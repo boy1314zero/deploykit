@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.deploykit/
+.preview/
+# 运行时数据（连接配置可能含混淆保存的密码）与本地生成的便携运行时
+data/
+runtime/

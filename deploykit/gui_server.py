@@ -1,0 +1,741 @@
+"""DeployKit 图形界面服务端：本地 Web UI（仅标准库 + paramiko）。
+
+启动后只监听 127.0.0.1，浏览器访问本地页面即可操作：
+连接（密钥/密码）→ 勾选部署环境 → 实时日志 → 端口防护复查 → 可选加固。
+
+安全设计：每个页面会话带随机 X-Token 请求头校验，跨站页面无法读取令牌，避免本地接口被 CSRF 调用。
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+import threading
+import time
+import uuid
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from . import __version__
+from .checks import FAIL, INFO, PASS, WARN, get_auditors
+from .cli import _default_key_path, _parse_ports
+from .config import PLUGIN_DIR, Profile, delete_profile, encode_password, load_profiles, relativize_key_path, upsert_profile
+from .containers import (
+    ACTIONS as CONTAINER_ACTIONS,
+    container_action,
+    container_logs,
+    deploy_container,
+    list_containers,
+    replace_container,
+    upgrade_container,
+    validate_deploy_spec,
+    validate_image,
+    validate_name,
+    validate_tag,
+)
+from .core import run_auditors, run_deployers, summarize
+from .deployers import DeployContext, get_deployer, get_deployers, inspect_all
+from .hardening import apply_firewall_baseline, apply_ssh_hardening
+from .ssh import SSHError, SSHSession
+from .system import detect_system
+
+HTML_FILE = Path(__file__).with_name("gui_static") / "index.html"
+
+
+class _LogStream:
+    """把远端流式输出按行写入 AppState 日志。"""
+
+    def __init__(self, state: "AppState"):
+        self.state = state
+        self.buf = ""
+
+    def __call__(self, text: str) -> None:
+        self.buf += text
+        while "\n" in self.buf:
+            line, self.buf = self.buf.split("\n", 1)
+            line = line.rstrip("\r")
+            if line.strip():
+                self.state.log("remote", line)
+
+    def flush(self) -> None:
+        if self.buf.strip():
+            self.state.log("remote", self.buf.strip())
+        self.buf = ""
+
+
+class AppState:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.session: SSHSession | None = None
+        self.ctx: DeployContext | None = None
+        self.logs: list[dict] = []
+        self._seq = 0
+        self.job: dict | None = None
+        self.detect: dict[str, str | None] = {}
+        self.audit: dict | None = None
+        self.containers: list[dict] = []
+        self.containers_error: str | None = None
+        self.container_logs: dict | None = None
+        self.stream = _LogStream(self)
+
+    # ------------------------------------------------------------------ 日志
+    def log(self, level: str, text: str) -> None:
+        with self.lock:
+            self._seq += 1
+            self.logs.append(
+                {"seq": self._seq, "t": time.strftime("%H:%M:%S"), "level": level, "text": str(text)}
+            )
+            if len(self.logs) > 3000:
+                self.logs = self.logs[-2000:]
+
+    def _logs_since(self, seq: int) -> tuple[list[dict], int]:
+        with self.lock:
+            return [x for x in self.logs if x["seq"] > seq], self._seq
+
+    # ------------------------------------------------------------------ 状态快照
+    def snapshot(self, since: int) -> dict:
+        with self.lock:
+            logs, seq = self._logs_since(since)
+            profiles = load_profiles()
+            connected = self.session is not None and self.ctx is not None
+            system = None
+            target = None
+            ssh_port = None
+            if connected:
+                target = self.session.target
+                si = self.ctx.system
+                system = {
+                    "hostname": si.hostname,
+                    "os_name": si.os_name,
+                    "distro_id": si.distro_id,
+                    "version_id": si.version_id,
+                    "family": si.family,
+                    "pkg": si.pkg,
+                    "init": si.init,
+                    "arch": si.arch,
+                    "kernel": si.kernel,
+                }
+                ssh_port = self.ctx.options.get("ssh_port")
+            return {
+                "version": __version__,
+                "connected": connected,
+                "target": target,
+                "system": system,
+                "ssh_port": ssh_port,
+                "deployers": [
+                    {
+                        "id": d.id,
+                        "name": d.name,
+                        "description": d.description,
+                        "installed": bool(self.detect.get(d.id, {}).get("installed")),
+                        "version": self.detect.get(d.id, {}).get("version"),
+                        "running": self.detect.get(d.id, {}).get("running"),
+                        "unit": self.detect.get(d.id, {}).get("unit"),
+                        "versions": d.version_choices(),
+                        "default_version": d.default_version,
+                    }
+                    for d in get_deployers()
+                ],
+                "auditors": [{"id": a.id, "name": a.name} for a in get_auditors()],
+                "profiles": [
+                    {
+                        "name": p.name,
+                        "host": p.host,
+                        "port": p.port,
+                        "user": p.user,
+                        "auth": p.auth,
+                        "key_path": p.key_path,
+                        "has_password": bool(p.password_enc),
+                    }
+                    for p in profiles.values()
+                ],
+                "logs": logs,
+                "log_seq": seq,
+                "job": self.job,
+                "audit": self.audit,
+                "containers": self.containers,
+                "containers_error": self.containers_error,
+                "container_logs": self.container_logs,
+                "docker_installed": bool(self.detect.get("docker", {}).get("installed")),
+                "default_key": _default_key_path(),
+                "plugin_dir": str(PLUGIN_DIR),
+            }
+
+    # ------------------------------------------------------------------ 连接管理
+    def disconnect(self) -> None:
+        with self.lock:
+            s = self.session
+            self.session = None
+            self.ctx = None
+            self.detect = {}
+            self.audit = None
+            self.containers = []
+            self.containers_error = None
+            self.container_logs = None
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+    def _job_running(self) -> bool:
+        return bool(self.job and self.job.get("running"))
+
+    def connect(self, data: dict) -> dict:
+        if self._job_running():
+            return {"ok": False, "error": "任务执行中，无法切换连接"}
+        self.disconnect()
+
+        host = str(data.get("host") or "").strip()
+        if not host:
+            return {"ok": False, "error": "请填写服务器地址"}
+        try:
+            port = int(data.get("port") or 22)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "端口必须是数字"}
+        user = str(data.get("user") or "root").strip() or "root"
+        auth = data.get("auth") if data.get("auth") in ("key", "password") else "key"
+        key_path = str(data.get("key_path") or "").strip()
+        password = data.get("password") or None
+        sudo_password = data.get("sudo_password") or None
+
+        # 密码留空时尝试使用已保存配置里的密码
+        if auth == "password" and password is None:
+            for p in load_profiles().values():
+                if p.host == host and p.port == port and p.user == user and p.auth == "password" and p.password():
+                    password = p.password()
+                    break
+            if password is None:
+                return {"ok": False, "error": "请输入登录密码"}
+        if auth == "key" and not key_path:
+            key_path = _default_key_path()
+            if not key_path:
+                return {"ok": False, "error": "请填写私钥路径"}
+
+        session = SSHSession(
+            host=host,
+            port=port,
+            user=user,
+            auth=auth,
+            key_path=key_path,
+            password=password,
+            sudo_password=sudo_password,
+            on_output=self.stream,
+            timeout=15,
+        )
+        self.log("info", f"正在连接 {session.target} ...")
+        try:
+            session.connect()
+        except SSHError as e:
+            self.log("err", str(e))
+            return {"ok": False, "error": str(e)}
+        self.log("ok", "SSH 连接成功")
+
+        try:
+            system = detect_system(session)
+        except SSHError as e:
+            session.close()
+            self.log("err", f"系统探测失败: {e}")
+            return {"ok": False, "error": f"系统探测失败: {e}"}
+        ctx = DeployContext(ssh=session, system=system, options={"mirror": "none"}, log=lambda m: self.log("info", m))
+        self.log("ok", f"系统: {system.summary()}")
+        with self.lock:
+            self.session = session
+            self.ctx = ctx
+            self.detect = {}
+            self.audit = None
+
+        self.log("info", "正在探测已安装环境 ...")
+        probes = {p["id"]: p for p in inspect_all(ctx)}
+        with self.lock:
+            self.detect = probes
+        self._log_inventory(probes)
+        if probes.get("docker", {}).get("installed"):
+            self.log("info", "正在获取 Docker 容器列表 ...")
+            items = self.refresh_containers()
+            if self.containers_error:
+                self.log("warn", f"获取容器列表失败: {self.containers_error}")
+            else:
+                running = sum(1 for c in items if str(c.get("state", "")).lower() == "running")
+                self.log("ok", f"Docker 容器: {len(items)} 个（运行中 {running} 个）")
+
+        if data.get("save_profile"):
+            name = str(data.get("profile_name") or "").strip() or f"{user}@{host}"
+            prof = Profile(
+                name=name,
+                host=host,
+                port=port,
+                user=user,
+                auth=auth,
+                key_path=relativize_key_path(key_path) if auth == "key" else "",
+            )
+            if auth == "password" and data.get("save_password") and password:
+                prof.password_enc = encode_password(password)
+            upsert_profile(prof)
+            self.log("ok", f"已保存连接配置: {name}")
+        return {"ok": True}
+
+    # ------------------------------------------------------------------ 后台任务
+    def _start_job(self, kind: str, title: str, fn):
+        with self.lock:
+            if self._job_running():
+                return False, "已有任务正在执行，请稍候"
+            if self.session is None or self.ctx is None:
+                return False, "尚未连接服务器"
+            job = {"id": uuid.uuid4().hex[:8], "kind": kind, "title": title, "running": True, "error": None, "result": None}
+            self.job = job
+        threading.Thread(target=self._run_job, args=(job, fn), daemon=True).start()
+        return True, job["id"]
+
+    def _run_job(self, job: dict, fn) -> None:
+        try:
+            result = fn()
+            with self.lock:
+                job["result"] = result
+        except Exception as e:
+            self.log("err", f"{job['title']}失败: {e}")
+            with self.lock:
+                job["error"] = str(e)
+        finally:
+            self.stream.flush()
+            with self.lock:
+                job["running"] = False
+
+    def _log_inventory(self, probes: dict) -> None:
+        """把环境盘点结果写入日志（已安装的项 + 版本 + 运行状态）。"""
+        installed = [p for p in probes.values() if p.get("installed")]
+        if not installed:
+            self.log("info", f"环境检测: 未发现已安装的环境（0/{len(probes)}），可按需部署")
+            return
+        parts = []
+        for p in installed:
+            tag = "运行中" if p.get("running") is True else ("未启动" if p.get("running") is False else "")
+            ver = f" {p['version']}" if p.get("version") else ""
+            parts.append(f"{p['id']}{ver}" + (f"（{tag}）" if tag else ""))
+        self.log("ok", f"环境检测: 已安装 {len(installed)}/{len(probes)} 项 → " + "；".join(parts))
+        self.log("info", "已安装的环境在部署时会自动跳过安装，只做必要的收尾配置")
+
+    def _refresh_detect(self) -> None:
+        ctx = self.ctx
+        if ctx is None:
+            return
+        probes = {p["id"]: p for p in inspect_all(ctx)}
+        with self.lock:
+            self.detect = probes
+
+    # ------------------------------------------------------------------ 容器管理
+    def refresh_containers(self) -> list[dict]:
+        ctx = self.ctx
+        if ctx is None:
+            return []
+        try:
+            items = list_containers(ctx)
+            with self.lock:
+                self.containers = items
+                self.containers_error = None
+            return items
+        except Exception as e:
+            with self.lock:
+                self.containers = []
+                self.containers_error = str(e)
+            return []
+
+    def _start_container_job(self, title: str, fn):
+        ctx = self.ctx
+
+        def wrapped():
+            result = fn(ctx)
+            self.refresh_containers()
+            return result
+
+        return self._start_job("container", title, wrapped)
+
+    def start_container_refresh(self):
+        ctx = self.ctx
+
+        def fn():
+            items = self.refresh_containers()
+            if self.containers_error:
+                raise RuntimeError(self.containers_error)
+            self.log("ok", f"容器列表已刷新: {len(items)} 个")
+            return {"containers": items}
+
+        return self._start_job("containers", "刷新容器列表", fn)
+
+    def start_container_deploy(self, spec: dict):
+        def fn(ctx):
+            self.log("info", f"部署容器: {spec.get('name')}（镜像 {spec.get('image')}）")
+            res = deploy_container(ctx, spec)
+            self.log("ok", f"容器已部署并启动: {res.get('name')}（{res.get('image')}）")
+            return res
+
+        return self._start_container_job("部署容器", fn)
+
+    def start_container_upgrade(self, name: str, image: str = "", tag: str = "", force: bool = False):
+        def fn(ctx):
+            self.log("info", f"升级容器: {name}")
+            res = upgrade_container(ctx, name, image=image or None, tag=tag or None, force=force)
+            if res.get("changed"):
+                self.log("ok", f"容器 {name} 已升级: {res.get('old_image')} → {res.get('new_image')}")
+            else:
+                self.log("info", f"容器 {name} 镜像已是最新，无需升级")
+            return res
+
+        return self._start_container_job("升级容器", fn)
+
+    def start_container_replace(self, name: str, **kwargs):
+        def fn(ctx):
+            self.log("info", f"替换容器: {name}")
+            res = replace_container(ctx, name, **kwargs)
+            self.log("ok", f"容器 {name} 替换完成: {res.get('new_image')}")
+            return res
+
+        return self._start_container_job("替换容器", fn)
+
+    def start_container_action(self, name: str, action: str):
+        labels = {"start": "启动", "stop": "停止", "restart": "重启", "rm": "删除"}
+        label = labels.get(action, action)
+
+        def fn(ctx):
+            res = container_action(ctx, name, action)
+            self.log("ok", f"容器 {name} 已{label}")
+            return res
+
+        return self._start_container_job(f"容器{label}", fn)
+
+    def fetch_container_logs(self, name: str, tail: int = 200) -> dict:
+        ctx = self.ctx
+        if ctx is None:
+            return {"ok": False, "error": "尚未连接服务器"}
+        try:
+            name = validate_name(name)
+            text = container_logs(ctx, name, tail)
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+        res = {"name": name, "text": text, "at": time.strftime("%H:%M:%S")}
+        with self.lock:
+            self.container_logs = res
+        return {"ok": True, **res}
+
+    def _do_audit(self, ctx: DeployContext) -> dict:
+        findings = run_auditors(ctx)
+        res = {
+            "findings": [f.__dict__ for f in findings],
+            "counts": summarize(findings),
+            "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        with self.lock:
+            self.audit = res
+        return res
+
+    def start_deploy(self, ids: list[str], mirror: str, node_major: str = "24", versions: dict | None = None):
+        ctx = self.ctx
+        versions = versions if isinstance(versions, dict) else {}
+
+        def fn():
+            ctx.options["mirror"] = "cn" if mirror == "cn" else "none"
+            chosen_node = str(versions.get("nodejs") or node_major or "24")
+            ctx.options["node_major"] = chosen_node
+            for did, raw in versions.items():
+                d = get_deployer(did)
+                if d is None or not d.version_options:
+                    continue
+                val = str(raw or "").strip()
+                if not d.is_valid_version(val):
+                    continue
+                ctx.options[d.version_key] = val
+            if "nodejs" in versions:
+                ctx.options["nodejs_version"] = str(versions.get("nodejs") or "").strip()
+            outcomes = run_deployers(ctx, ids, notify=lambda lvl, txt: self.log(lvl, txt))
+            self._refresh_detect()
+            if self.detect.get("docker", {}).get("installed"):
+                self.refresh_containers()
+            return {
+                "outcomes": [
+                    {"id": o.deployer_id, "name": o.name, "ok": o.ok, "message": o.message} for o in outcomes
+                ]
+            }
+
+        return self._start_job("deploy", "部署环境", fn)
+
+    def start_audit(self):
+        ctx = self.ctx
+
+        def fn():
+            self.log("info", "开始端口防护复查 ...")
+            res = self._do_audit(ctx)
+            c = res["counts"]
+            self.log("ok", f"复查完成: {c[PASS]} 通过 / {c[WARN]} 警告 / {c[FAIL]} 失败 / {c[INFO]} 信息")
+            return res
+
+        return self._start_job("audit", "端口防护复查", fn)
+
+    def start_harden(self, firewall: bool, ssh: bool, allow_ports: list[int]):
+        ctx = self.ctx
+
+        def fn():
+            notes: list[str] = []
+            if firewall:
+                self.log("info", "应用防火墙基线加固 ...")
+                notes += apply_firewall_baseline(ctx, allow_ports)
+            if ssh:
+                self.log("info", "应用 SSH 加固 ...")
+                notes += apply_ssh_hardening(ctx, disable_password_auth=True)
+            self.log("info", "加固完成，重新复查 ...")
+            res = self._do_audit(ctx)
+            res["notes"] = notes
+            c = res["counts"]
+            self.log("ok", f"加固后复查: {c[PASS]} 通过 / {c[WARN]} 警告 / {c[FAIL]} 失败 / {c[INFO]} 信息")
+            return {"notes": notes, "audit": res}
+
+        return self._start_job("harden", "基础加固", fn)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "DeployKitGUI/" + __version__
+
+    def log_message(self, fmt, *args):  # 静默访问日志
+        pass
+
+    @property
+    def state(self) -> AppState:
+        return self.server.state  # type: ignore[attr-defined]
+
+    # ------------------------------------------------------------------ 输出
+    def _send(self, code: int, body: bytes, ctype: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _json(self, obj, code: int = 200) -> None:
+        self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+
+    # ------------------------------------------------------------------ GET
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path in ("/", "/index.html"):
+            try:
+                html = HTML_FILE.read_text(encoding="utf-8").replace("__TOKEN__", self.server.token)  # type: ignore[attr-defined]
+            except OSError:
+                self._send(500, b"index.html missing", "text/plain; charset=utf-8")
+                return
+            self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if parsed.path == "/api/state":
+            qs = parse_qs(parsed.query)
+            try:
+                since = int(qs.get("since", ["0"])[0] or 0)
+            except ValueError:
+                since = 0
+            self._json(self.state.snapshot(since))
+            return
+        if parsed.path == "/favicon.ico":
+            self._send(204, b"", "image/x-icon")
+            return
+        self._json({"ok": False, "error": "not found"}, 404)
+
+    # ------------------------------------------------------------------ POST
+    def do_POST(self) -> None:
+        token = self.headers.get("X-Token", "")
+        expected = self.server.token  # type: ignore[attr-defined]
+        if not token or not secrets.compare_digest(token, expected):
+            self._json({"ok": False, "error": "无效的会话令牌，请刷新页面"}, 403)
+            return
+        parsed = urlparse(self.path)
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            data = json.loads(raw.decode("utf-8") or "{}")
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+
+        path = parsed.path
+        if path == "/api/connect":
+            self._json(self.state.connect(data))
+            return
+        if path == "/api/disconnect":
+            if self.state._job_running():
+                self._json({"ok": False, "error": "任务执行中，无法断开"})
+                return
+            self.state.disconnect()
+            self.state.log("info", "已断开连接")
+            self._json({"ok": True})
+            return
+        if path == "/api/deploy":
+            ids = data.get("ids") or []
+            if not isinstance(ids, list) or not ids:
+                self._json({"ok": False, "error": "请先勾选要部署的环境"})
+                return
+            known = {d.id for d in get_deployers()}
+            bad = [i for i in ids if i not in known]
+            if bad:
+                self._json({"ok": False, "error": f"未知部署项: {', '.join(map(str, bad))}"})
+                return
+            versions = data.get("versions") or {}
+            if not isinstance(versions, dict):
+                versions = {}
+            for did, raw in versions.items():
+                d = get_deployer(did)
+                if d is None:
+                    self._json({"ok": False, "error": f"未知部署项: {did}"})
+                    return
+                val = str(raw or "").strip()
+                if not val:
+                    continue
+                if not d.version_options:
+                    self._json({"ok": False, "error": f"{d.name}（{d.id}）不支持指定版本"})
+                    return
+                if not d.is_valid_version(val):
+                    allowed = " / ".join(v for v, _ in d.version_options)
+                    self._json({"ok": False, "error": f"{d.id} 不支持的版本 {val}，可选: {allowed}"})
+                    return
+            ok, info = self.state.start_deploy(
+                ids, str(data.get("mirror") or "none"), str(data.get("node_major") or "24"), versions
+            )
+            self._json({"ok": ok, "job": info} if ok else {"ok": False, "error": info})
+            return
+        if path == "/api/audit":
+            ok, info = self.state.start_audit()
+            self._json({"ok": ok, "job": info} if ok else {"ok": False, "error": info})
+            return
+        if path == "/api/harden":
+            firewall = bool(data.get("firewall"))
+            ssh = bool(data.get("ssh"))
+            if not firewall and not ssh:
+                self._json({"ok": False, "error": "未选择任何加固项"})
+                return
+            ports = _parse_ports(str(data.get("allow_ports") or ""))
+            ok, info = self.state.start_harden(firewall, ssh, ports)
+            self._json({"ok": ok, "job": info} if ok else {"ok": False, "error": info})
+            return
+        if path == "/api/containers/refresh":
+            ok, info = self.state.start_container_refresh()
+            self._json({"ok": ok, "job": info} if ok else {"ok": False, "error": info})
+            return
+        if path == "/api/containers/deploy":
+            try:
+                spec = validate_deploy_spec(data)
+            except ValueError as e:
+                self._json({"ok": False, "error": str(e)})
+                return
+            ok, info = self.state.start_container_deploy(spec)
+            self._json({"ok": ok, "job": info} if ok else {"ok": False, "error": info})
+            return
+        if path == "/api/containers/upgrade":
+            try:
+                name = validate_name(data.get("name"))
+                image = str(data.get("image") or "").strip()
+                tag = str(data.get("tag") or "").strip()
+                if image:
+                    validate_image(image)
+                if tag:
+                    validate_tag(tag)
+            except ValueError as e:
+                self._json({"ok": False, "error": str(e)})
+                return
+            ok, info = self.state.start_container_upgrade(name, image, tag, bool(data.get("force")))
+            self._json({"ok": ok, "job": info} if ok else {"ok": False, "error": info})
+            return
+        if path == "/api/containers/replace":
+            try:
+                name = validate_name(data.get("name"))
+                image = str(data.get("image") or "").strip()
+                tag = str(data.get("tag") or "").strip()
+                if image:
+                    validate_image(image)
+                if tag:
+                    validate_tag(tag)
+            except ValueError as e:
+                self._json({"ok": False, "error": str(e)})
+                return
+            kwargs = {}
+            if image:
+                kwargs["image"] = image
+            if tag:
+                kwargs["tag"] = tag
+            for key in ("env", "ports", "volumes", "command", "network", "restart"):
+                val = data.get(key)
+                if val:
+                    kwargs[key] = val
+            ok, info = self.state.start_container_replace(name, **kwargs)
+            self._json({"ok": ok, "job": info} if ok else {"ok": False, "error": info})
+            return
+        if path == "/api/containers/action":
+            action = str(data.get("action") or "").strip().lower()
+            if action not in CONTAINER_ACTIONS:
+                self._json({"ok": False, "error": f"不支持的容器操作: {action}"})
+                return
+            try:
+                name = validate_name(data.get("name"))
+            except ValueError as e:
+                self._json({"ok": False, "error": str(e)})
+                return
+            ok, info = self.state.start_container_action(name, action)
+            self._json({"ok": ok, "job": info} if ok else {"ok": False, "error": info})
+            return
+        if path == "/api/containers/logs":
+            try:
+                name = validate_name(data.get("name"))
+            except ValueError as e:
+                self._json({"ok": False, "error": str(e)})
+                return
+            try:
+                tail = int(data.get("tail") or 200)
+            except (TypeError, ValueError):
+                tail = 200
+            self._json(self.state.fetch_container_logs(name, tail))
+            return
+        if path == "/api/profile/delete":
+            name = str(data.get("name") or "").strip()
+            deleted = delete_profile(name) if name else False
+            self._json({"ok": deleted, "error": None if deleted else "未找到该连接配置"})
+            return
+        self._json({"ok": False, "error": "not found"}, 404)
+
+
+class GUIServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="deploykit-gui", description="DeployKit 图形界面（本地 Web UI）")
+    parser.add_argument("--host", default="127.0.0.1", help="监听地址（默认仅本机 127.0.0.1）")
+    parser.add_argument("--port", type=int, default=8765, help="监听端口（默认 8765，被占用时自动换空闲端口）")
+    parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
+    args = parser.parse_args(argv)
+
+    state = AppState()
+    try:
+        httpd = GUIServer((args.host, args.port), Handler)
+    except OSError:
+        httpd = GUIServer((args.host, 0), Handler)
+    httpd.state = state  # type: ignore[attr-defined]
+    httpd.token = secrets.token_hex(16)  # type: ignore[attr-defined]
+    port = httpd.server_address[1]
+    url = f"http://{args.host}:{port}/"
+    print(f"DeployKit GUI 已启动: {url}", flush=True)
+    print("按 Ctrl+C 退出", flush=True)
+    if not args.no_browser:
+        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已退出")
+    finally:
+        state.disconnect()
+        httpd.server_close()
+    return 0

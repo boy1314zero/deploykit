@@ -1,0 +1,965 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeployKit · 服务器快速部署与端口防护复查</title>
+<style>
+  :root {
+    --bg: #f2f5fb;
+    --card: #ffffff;
+    --text: #1b2233;
+    --muted: #6b7488;
+    --border: #e2e7f0;
+    --accent: #2f6fed;
+    --accent-dark: #1f57c9;
+    --accent-soft: #eaf1ff;
+    --ok: #18794e;
+    --ok-bg: #e7f6ee;
+    --warn: #a15c00;
+    --warn-bg: #fff3df;
+    --fail: #c62a2f;
+    --fail-bg: #fdecec;
+    --info: #0b63c5;
+    --info-bg: #e7f0fc;
+    --radius: 14px;
+    --shadow: 0 1px 2px rgba(20, 30, 60, .04), 0 8px 24px rgba(20, 30, 60, .06);
+    --mono: "JetBrains Mono", "Cascadia Mono", Consolas, "Courier New", monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.55 -apple-system, "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Noto Sans SC", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  code { font-family: var(--mono); font-size: 12px; color: var(--muted); background: #f1f4fa; padding: 1px 6px; border-radius: 5px; }
+
+  /* ---------- 顶栏 ---------- */
+  header {
+    position: sticky; top: 0; z-index: 20;
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 14px 28px;
+    background: linear-gradient(90deg, #16213e 0%, #1e3a8a 55%, #2f6fed 100%);
+    color: #fff;
+    box-shadow: 0 4px 18px rgba(22, 33, 62, .25);
+  }
+  .brand { display: flex; align-items: baseline; gap: 12px; min-width: 0; }
+  .brand .logo { font-size: 20px; font-weight: 700; letter-spacing: .3px; }
+  .brand .sub { font-size: 12.5px; opacity: .78; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .brand .ver { font-size: 11px; opacity: .6; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 6px 14px; border-radius: 999px; font-size: 12.5px; white-space: nowrap;
+    background: rgba(255, 255, 255, .14); border: 1px solid rgba(255, 255, 255, .22);
+  }
+  .pill .dot { width: 8px; height: 8px; border-radius: 50%; background: #9aa7c7; }
+  .pill.on { background: rgba(52, 211, 153, .18); border-color: rgba(52, 211, 153, .45); }
+  .pill.on .dot { background: #34d399; box-shadow: 0 0 0 3px rgba(52, 211, 153, .25); }
+  .pill.busy .dot { background: #fbbf24; animation: pulse 1s infinite; }
+  @keyframes pulse { 50% { opacity: .35; } }
+
+  /* ---------- 布局 ---------- */
+  .layout {
+    display: grid; grid-template-columns: 400px minmax(0, 1fr); gap: 18px;
+    max-width: 1440px; margin: 0 auto; padding: 20px 24px 40px;
+    align-items: start;
+  }
+  .sidebar, .main { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+  @media (max-width: 1020px) { .layout { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+    box-shadow: var(--shadow); padding: 18px 18px 16px;
+  }
+  .card h2 { margin: 0 0 12px; font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .card h2 .step-no {
+    display: inline-flex; width: 22px; height: 22px; border-radius: 7px; align-items: center; justify-content: center;
+    background: var(--accent-soft); color: var(--accent); font-size: 12px; font-weight: 700;
+  }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+  .card-head h2 { margin: 0; }
+  .hint { margin: 10px 0 0; font-size: 12px; color: var(--muted); line-height: 1.6; }
+  .hidden { display: none !important; }
+
+  /* ---------- 表单 ---------- */
+  label.field { display: block; margin-bottom: 10px; }
+  label.field > span { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  input[type=text], input[type=password], input[type=number], select, textarea {
+    width: 100%; height: 34px; padding: 0 10px; font-size: 13.5px; color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px; background: #fbfcfe; outline: none;
+    transition: border-color .15s, box-shadow .15s; font-family: inherit;
+  }
+  textarea { height: auto; min-height: 52px; padding: 6px 10px; resize: vertical; line-height: 1.5; }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(47, 111, 237, .14); background: #fff; }
+  .row { display: flex; gap: 10px; }
+  .row > * { min-width: 0; }
+  .row .grow { flex: 1; }
+  .w-port { width: 84px; flex: none; }
+  .check { display: flex; align-items: center; gap: 7px; font-size: 13px; cursor: pointer; user-select: none; }
+  .check input { width: 15px; height: 15px; accent-color: var(--accent); }
+  .seg { display: inline-flex; background: #eef1f7; border-radius: 9px; padding: 3px; margin-bottom: 10px; }
+  .seg button {
+    border: 0; background: transparent; padding: 5px 16px; border-radius: 7px; font-size: 13px; cursor: pointer;
+    color: var(--muted); font-family: inherit; transition: all .15s;
+  }
+  .seg button.active { background: #fff; color: var(--accent); font-weight: 600; box-shadow: 0 1px 3px rgba(20, 30, 60, .12); }
+
+  button {
+    font-family: inherit; font-size: 13.5px; cursor: pointer; border-radius: 9px; border: 1px solid var(--border);
+    background: #fff; color: var(--text); padding: 7px 14px; transition: all .15s; white-space: nowrap;
+  }
+  button:hover:not(:disabled) { border-color: #c9d3e6; background: #f7f9fd; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.primary:hover:not(:disabled) { background: var(--accent-dark); border-color: var(--accent-dark); }
+  button.danger { background: #fff; border-color: #f0c2c3; color: var(--fail); }
+  button.danger:hover:not(:disabled) { background: var(--fail-bg); border-color: #e39a9c; }
+  button.ghost { border-color: transparent; background: transparent; color: var(--muted); padding: 4px 8px; font-size: 12.5px; }
+  button.ghost:hover:not(:disabled) { background: #f1f4fa; color: var(--text); }
+  button.block { width: 100%; height: 38px; }
+  .actions { display: flex; gap: 10px; margin-top: 12px; }
+  .actions button { flex: 1; }
+
+  /* ---------- 部署项 ---------- */
+  .dep-item {
+    display: flex; gap: 10px; align-items: flex-start; padding: 9px 10px; border-radius: 10px;
+    border: 1px solid transparent; transition: background .12s, border-color .12s;
+  }
+  .dep-item:hover { background: #f6f8fd; }
+  .dep-main { display: flex; gap: 10px; align-items: flex-start; flex: 1; min-width: 0; cursor: pointer; }
+  .dep-main input { margin-top: 3px; width: 15px; height: 15px; accent-color: var(--accent); flex: none; }
+  .dep-ver { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px; color: var(--muted); }
+  .ver-select {
+    width: auto; max-width: 230px; height: 28px; padding: 0 6px; font-size: 12px;
+    color: var(--text); border: 1px solid var(--border); border-radius: 7px; background: #fbfcfe; cursor: pointer;
+  }
+  .dep-body { min-width: 0; flex: 1; }
+  .dep-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .dep-name { font-weight: 600; font-size: 13.5px; }
+  .dep-desc { font-size: 12px; color: var(--muted); margin-top: 1px; }
+  .ver {
+    font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--ok-bg); color: var(--ok); font-weight: 600;
+  }
+  .ver.stopped { background: var(--warn-bg); color: var(--warn); }
+
+  /* ---------- 系统信息 ---------- */
+  .system-card { background: linear-gradient(135deg, #ffffff 0%, #f4f8ff 100%); }
+  .sys-title { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; margin-bottom: 10px; }
+  .sys-title .dot { width: 9px; height: 9px; border-radius: 50%; background: #c2cadb; }
+  .sys-title .dot.ok { background: #22c55e; }
+  .sys-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px 18px; }
+  .sys-grid > div { font-size: 13px; }
+  .sys-grid span { display: block; font-size: 11.5px; color: var(--muted); margin-bottom: 1px; }
+  .sys-empty { color: var(--muted); font-size: 13px; }
+
+  /* ---------- 容器管理 ---------- */
+  .ctr-form { background: #f8faff; border: 1px solid var(--border); border-radius: 11px; padding: 12px 12px 4px; margin-bottom: 12px; }
+  .ctr-item { border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px; margin-bottom: 8px; background: #fff; }
+  .ctr-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .ctr-name { font-weight: 600; font-size: 13.5px; }
+  .ctr-image { font-family: var(--mono); font-size: 12px; color: var(--muted); word-break: break-all; }
+  .ctr-state { font-size: 11px; padding: 1px 7px; border-radius: 999px; font-weight: 600; background: #eef1f7; color: var(--muted); }
+  .ctr-state.running { background: var(--ok-bg); color: var(--ok); }
+  .ctr-state.exited, .ctr-state.dead { background: var(--fail-bg); color: var(--fail); }
+  .ctr-state.paused, .ctr-state.restarting { background: var(--warn-bg); color: var(--warn); }
+  .ctr-meta { font-size: 12px; color: var(--muted); margin-top: 2px; word-break: break-word; }
+  .ctr-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 7px; }
+  .ctr-actions button { padding: 3px 9px; font-size: 12px; border-radius: 7px; }
+  .ctr-logs { max-height: 260px; overflow: auto; background: #0e1628; color: #cbd5e1; border-radius: 10px; padding: 10px 12px; font-family: var(--mono); font-size: 12px; line-height: 1.6; margin: 0; white-space: pre-wrap; word-break: break-word; }
+
+  /* ---------- 复查结果 ---------- */
+  .summary { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+  .chip { padding: 3px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .chip.pass { background: var(--ok-bg); color: var(--ok); }
+  .chip.warn { background: var(--warn-bg); color: var(--warn); }
+  .chip.fail { background: var(--fail-bg); color: var(--fail); }
+  .chip.info { background: var(--info-bg); color: var(--info); }
+  .audit-time { margin-left: auto; font-size: 12px; color: var(--muted); }
+  .finding {
+    border: 1px solid var(--border); border-left: 4px solid #cbd5e1; border-radius: 10px;
+    padding: 9px 12px; margin-bottom: 8px; background: #fff;
+  }
+  .finding.fail { border-left-color: #e5484d; background: #fffafa; }
+  .finding.warn { border-left-color: #e9a23b; background: #fffdf8; }
+  .finding.pass { border-left-color: #2f9e63; }
+  .finding.info { border-left-color: #4f8fdd; }
+  .f-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .badge { font-size: 10.5px; font-weight: 700; letter-spacing: .4px; padding: 1px 7px; border-radius: 5px; }
+  .badge.pass { background: var(--ok-bg); color: var(--ok); }
+  .badge.warn { background: var(--warn-bg); color: var(--warn); }
+  .badge.fail { background: var(--fail-bg); color: var(--fail); }
+  .badge.info { background: var(--info-bg); color: var(--info); }
+  .f-item { font-weight: 600; font-size: 13.5px; }
+  .f-detail { font-size: 13px; color: #39445a; margin-top: 3px; word-break: break-word; }
+  .f-advice { font-size: 12.5px; color: var(--muted); margin-top: 3px; }
+  .notes { background: var(--ok-bg); border-radius: 10px; padding: 9px 12px; margin-bottom: 10px; font-size: 13px; color: #14532d; }
+  .notes div + div { margin-top: 2px; }
+  .empty { color: var(--muted); font-size: 13px; padding: 14px 0; text-align: center; }
+
+  /* ---------- 日志 ---------- */
+  .log-card { padding-bottom: 12px; }
+  .log {
+    height: 300px; overflow-y: auto; background: #0e1628; border-radius: 10px; padding: 10px 12px;
+    font-family: var(--mono); font-size: 12px; line-height: 1.65; color: #cbd5e1;
+  }
+  .log-line { display: flex; gap: 10px; white-space: pre-wrap; word-break: break-word; }
+  .log-line .lt { color: #5b6b8c; flex: none; user-select: none; }
+  .log-line.info .lx { color: #93c5fd; }
+  .log-line.ok .lx { color: #6ee7b7; }
+  .log-line.warn .lx { color: #fcd34d; }
+  .log-line.err .lx { color: #fca5a5; }
+  .log-line.step .lx { color: #fff; font-weight: 700; }
+  .log-line.remote .lx { color: #a8b3c9; }
+  .log:empty::before { content: "等待操作 ..."; color: #5b6b8c; }
+
+  /* ---------- Toast ---------- */
+  #toasts { position: fixed; right: 20px; top: 72px; z-index: 50; display: flex; flex-direction: column; gap: 8px; max-width: 380px; }
+  .toast {
+    padding: 10px 14px; border-radius: 10px; font-size: 13px; background: #1e293b; color: #fff;
+    box-shadow: 0 10px 30px rgba(15, 23, 42, .25); animation: slideIn .2s ease-out; word-break: break-word;
+  }
+  .toast.ok { background: #14532d; }
+  .toast.err { background: #7f1d1d; }
+  .toast.warn { background: #78350f; }
+  .toast.out { opacity: 0; transform: translateY(-4px); transition: all .3s; }
+  @keyframes slideIn { from { opacity: 0; transform: translateY(-6px); } }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <span class="logo">🐟 DeployKit</span>
+    <span class="sub">服务器快速部署 · 端口防护复查</span>
+    <span class="ver" id="ver"></span>
+  </div>
+  <div class="pill" id="connPill"><span class="dot"></span><span id="connText">未连接</span></div>
+</header>
+
+<div class="layout">
+  <!-- ================= 左侧 ================= -->
+  <aside class="sidebar">
+    <section class="card">
+      <h2><span class="step-no">1</span>连接服务器</h2>
+
+      <label class="field">
+        <span>已保存的连接</span>
+        <div class="row">
+          <select id="profileSelect" class="grow"><option value="">— 新建连接 —</option></select>
+          <button id="deleteProfileBtn" class="ghost" title="删除所选配置">删除</button>
+        </div>
+      </label>
+
+      <div class="row">
+        <label class="field grow"><span>主机地址</span><input type="text" id="host" placeholder="IP 或域名" autocomplete="off" spellcheck="false"></label>
+        <label class="field w-port"><span>端口</span><input type="number" id="port" value="22" min="1" max="65535"></label>
+      </div>
+      <label class="field"><span>用户名</span><input type="text" id="user" value="root" autocomplete="off" spellcheck="false"></label>
+
+      <div class="seg" id="authSeg">
+        <button type="button" data-auth="key" class="active">密钥</button>
+        <button type="button" data-auth="password">密码</button>
+      </div>
+
+      <label class="field" id="keyRow"><span>私钥路径</span><input type="text" id="keyPath" placeholder="~/.ssh/id_ed25519" autocomplete="off" spellcheck="false"></label>
+      <label class="field hidden" id="pwdRow"><span>登录密码</span><input type="password" id="password" placeholder="登录密码" autocomplete="new-password"></label>
+      <label class="field"><span>sudo 密码（可选，普通用户且非免密 sudo 时填写）</span><input type="password" id="sudoPassword" placeholder="留空则尝试免密 sudo" autocomplete="new-password"></label>
+
+      <label class="check" style="margin: 2px 0 8px;"><input type="checkbox" id="saveProfile"> 连接成功后保存此配置</label>
+      <label class="field hidden" id="profileNameRow"><span>配置名称</span><input type="text" id="profileName" placeholder="默认 用户名@主机"></label>
+      <label class="check hidden" id="savePwdRow" style="margin-bottom: 10px;"><input type="checkbox" id="savePassword"> 同时保存登录密码（仅 base64 混淆，非加密）</label>
+
+      <div class="actions" style="margin-top: 4px;">
+        <button id="connectBtn" class="primary block">连接</button>
+        <button id="disconnectBtn" class="danger hidden" style="flex: 0 0 92px;">断开</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2><span class="step-no">2</span>选择部署环境</h2>
+      <div class="row" style="align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 8px 14px;">
+        <label class="check"><input type="checkbox" id="mirrorCn"> 使用国内镜像源</label>
+        <span class="hint" style="margin: 0;">各环境版本在下方条目内选择</span>
+      </div>
+      <div id="deployerList"></div>
+      <div class="actions">
+        <button id="deployBtn" class="primary" disabled>部署所选环境</button>
+      </div>
+    </section>
+  </aside>
+
+  <!-- ================= 右侧 ================= -->
+  <section class="main">
+    <section class="card system-card" id="sysCard">
+      <div class="sys-empty">尚未连接服务器。填写左侧信息后点击「连接」。</div>
+    </section>
+
+    <section class="card" id="ctrCard">
+      <div class="card-head">
+        <h2><span class="step-no">3</span>Docker 容器管理</h2>
+        <div class="row" style="gap: 8px;">
+          <button id="ctrToggleDeploy" class="ghost">部署新容器</button>
+          <button id="ctrRefreshBtn" disabled>刷新列表</button>
+        </div>
+      </div>
+      <div id="ctrDeployForm" class="ctr-form hidden">
+        <div class="row" style="flex-wrap: wrap; gap: 0 10px;">
+          <label class="field grow" style="min-width: 150px;"><span>容器名</span><input type="text" id="ctrName" placeholder="如 web" autocomplete="off" spellcheck="false"></label>
+          <label class="field grow" style="min-width: 210px;"><span>镜像</span><input type="text" id="ctrImage" placeholder="nginx:1.27" autocomplete="off" spellcheck="false"></label>
+          <label class="field" style="width: 150px;"><span>重启策略</span>
+            <select id="ctrRestart">
+              <option value="unless-stopped">unless-stopped</option>
+              <option value="always">always</option>
+              <option value="on-failure">on-failure</option>
+              <option value="no">no</option>
+            </select>
+          </label>
+        </div>
+        <div class="row" style="flex-wrap: wrap; gap: 0 10px;">
+          <label class="field grow" style="min-width: 160px;"><span>端口映射（逗号分隔）</span><input type="text" id="ctrPorts" placeholder="80:80,443:443" autocomplete="off" spellcheck="false"></label>
+          <label class="field grow" style="min-width: 160px;"><span>卷挂载（逗号分隔）</span><input type="text" id="ctrVolumes" placeholder="/data/html:/usr/share/nginx/html" autocomplete="off" spellcheck="false"></label>
+        </div>
+        <div class="row" style="flex-wrap: wrap; gap: 0 10px;">
+          <label class="field grow" style="min-width: 180px;"><span>环境变量（每行 KEY=VALUE）</span><textarea id="ctrEnv" rows="2" placeholder="TZ=Asia/Shanghai"></textarea></label>
+          <label class="field grow" style="min-width: 140px;"><span>网络（可选）</span><input type="text" id="ctrNetwork" placeholder="默认 bridge" autocomplete="off" spellcheck="false"></label>
+        </div>
+        <div class="actions" style="margin: 2px 0 8px;">
+          <button id="ctrDeployBtn" class="primary">拉取镜像并启动</button>
+        </div>
+      </div>
+      <div id="ctrList"><div class="empty">连接服务器后显示 Docker 容器（需已安装 Docker）。</div></div>
+      <div id="ctrLogsBox" class="hidden" style="margin-top: 10px;">
+        <div class="row" style="justify-content: space-between; align-items: center; margin-bottom: 6px;">
+          <strong id="ctrLogsTitle" style="font-size: 13px;"></strong>
+          <button id="ctrLogsClose" class="ghost">关闭</button>
+        </div>
+        <pre id="ctrLogs" class="ctr-logs"></pre>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2><span class="step-no">4</span>端口防护复查</h2>
+        <button id="auditBtn" disabled>开始复查</button>
+      </div>
+      <div class="summary" id="summary"></div>
+      <div id="findings"><div class="empty">连接后点击「开始复查」，检查监听端口、SSH 配置与防火墙状态。</div></div>
+    </section>
+
+    <section class="card">
+      <h2><span class="step-no">5</span>基础加固（可选）</h2>
+      <div class="row" style="align-items: flex-end; flex-wrap: wrap;">
+        <label class="field grow" style="margin-bottom: 0; max-width: 320px;">
+          <span>加固时额外放行的业务端口（逗号分隔，留空只放行 SSH）</span>
+          <input type="text" id="allowPorts" placeholder="如 80,443" autocomplete="off">
+        </label>
+        <div class="row" style="gap: 8px;">
+          <button id="firewallBtn" disabled>防火墙基线加固</button>
+          <button id="sshBtn" class="danger" disabled>SSH 加固</button>
+        </div>
+      </div>
+      <p class="hint">
+        防火墙：默认拒绝入站，仅放行 SSH 端口与上面填写的业务端口（Debian 系用 ufw，RHEL 系用 firewalld）。<br>
+        SSH 加固：写入 <code>99-deploykit-hardening.conf</code>（禁止 root 密码登录、MaxAuthTries 4、关闭 X11 转发）；确认存在 authorized_keys 公钥后关闭密码登录；<code>sshd -t</code> 校验失败自动回滚。加固后自动重新复查。
+      </p>
+    </section>
+
+    <section class="card log-card">
+      <div class="card-head">
+        <h2>运行日志</h2>
+        <button id="clearLogBtn" class="ghost">清空显示</button>
+      </div>
+      <div id="logBox" class="log"></div>
+    </section>
+  </section>
+</div>
+
+<div id="toasts"></div>
+
+<script>
+const TOKEN = "__TOKEN__";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+let logSeq = 0;
+let lastState = null;
+let authMode = "key";
+let profilesSig = "";
+let deployersSig = "";
+let selectedVersions = {};
+let containersSig = "";
+let lastAuditAt = null;
+let activeJobId = null;
+let notifiedJobId = null;
+let connecting = false;
+let pollTimer = null;
+
+/* ---------------- API ---------------- */
+async function api(path, body) {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Token": TOKEN },
+    body: JSON.stringify(body || {}),
+  });
+  let data = null;
+  try { data = await res.json(); } catch (e) { /* ignore */ }
+  if (!res.ok || !data || data.ok === false) {
+    throw new Error((data && data.error) || ("请求失败: HTTP " + res.status));
+  }
+  return data;
+}
+
+function toast(msg, kind = "info") {
+  const box = $("toasts");
+  const el = document.createElement("div");
+  el.className = "toast " + kind;
+  el.textContent = msg;
+  box.appendChild(el);
+  setTimeout(() => { el.classList.add("out"); setTimeout(() => el.remove(), 320); }, 4200);
+}
+
+/* ---------------- 渲染 ---------------- */
+function appendLogs(logs) {
+  if (!logs || !logs.length) return;
+  const box = $("logBox");
+  const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+  for (const l of logs) {
+    const div = document.createElement("div");
+    div.className = "log-line " + l.level;
+    div.innerHTML = '<span class="lt">' + esc(l.t) + '</span><span class="lx">' + esc(l.text) + '</span>';
+    box.appendChild(div);
+  }
+  while (box.childNodes.length > 1500) box.removeChild(box.firstChild);
+  if (stick) box.scrollTop = box.scrollHeight;
+}
+
+function renderProfiles(st) {
+  const sig = JSON.stringify(st.profiles.map((p) => [p.name, p.host, p.port, p.user, p.auth, p.key_path, p.has_password]));
+  if (sig === profilesSig) return;
+  profilesSig = sig;
+  const sel = $("profileSelect");
+  const cur = sel.value;
+  sel.innerHTML = '<option value="">— 新建连接 —</option>';
+  for (const p of st.profiles) {
+    const opt = document.createElement("option");
+    opt.value = p.name;
+    opt.textContent = p.name + "  (" + p.user + "@" + p.host + ":" + p.port + ")";
+    sel.appendChild(opt);
+  }
+  if (st.profiles.some((p) => p.name === cur)) sel.value = cur;
+}
+
+function deployerBadge(d) {
+  if (!d.installed && !d.version) return "";
+  const title = esc(d.version || "已安装");
+  if (d.running === true) return '<span class="ver" title="' + title + '">已安装 · 运行中</span>';
+  if (d.running === false) return '<span class="ver stopped" title="' + title + ' · 服务未启动，部署时会自动启动">已安装 · 未启动</span>';
+  return '<span class="ver" title="' + title + '">已安装</span>';
+}
+
+function renderDeployers(st) {
+  const sig = JSON.stringify(st.deployers.map((d) => [
+    d.id, d.version, d.running, d.default_version,
+    (d.versions || []).map((v) => [v.value, v.label]),
+  ]));
+  if (sig === deployersSig) return;
+  deployersSig = sig;
+  const box = $("deployerList");
+  const checked = new Set([...box.querySelectorAll("input:checked")].map((i) => i.value));
+  box.innerHTML = "";
+  for (const d of st.deployers) {
+    const row = document.createElement("div");
+    row.className = "dep-item";
+    const main = document.createElement("label");
+    main.className = "dep-main";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.value = d.id;
+    cb.checked = checked.has(d.id);
+    const body = document.createElement("div");
+    body.className = "dep-body";
+    body.innerHTML =
+      '<div class="dep-title"><span class="dep-name">' + esc(d.name) + '</span><code>' + esc(d.id) + '</code>' +
+      deployerBadge(d) + '</div>' +
+      '<div class="dep-desc">' + esc(d.description) + '</div>';
+    if (d.versions && d.versions.length > 1) {
+      const verRow = document.createElement("div");
+      verRow.className = "dep-ver";
+      const verLabel = document.createElement("span");
+      verLabel.textContent = "版本";
+      const sel = document.createElement("select");
+      sel.className = "ver-select";
+      sel.dataset.id = d.id;
+      sel.title = "选择部署版本";
+      for (const opt of d.versions) {
+        const o = document.createElement("option");
+        o.value = opt.value;
+        o.textContent = opt.label;
+        sel.appendChild(o);
+      }
+      const want = (d.id in selectedVersions) ? selectedVersions[d.id] : (d.default_version || "");
+      sel.value = want;
+      if (sel.selectedIndex < 0) sel.value = d.default_version || "";
+      selectedVersions[d.id] = sel.value;
+      sel.addEventListener("change", () => { selectedVersions[d.id] = sel.value; });
+      verRow.appendChild(verLabel);
+      verRow.appendChild(sel);
+      body.appendChild(verRow);
+    }
+    main.addEventListener("click", (e) => {
+      if (e.target.closest("select")) e.preventDefault();
+    });
+    main.appendChild(cb);
+    main.appendChild(body);
+    row.appendChild(main);
+    box.appendChild(row);
+  }
+}
+
+function renderContainers(st) {
+  const box = $("ctrList");
+  const dockerOk = !!st.docker_installed;
+  if (!st.connected) {
+    if (containersSig !== "disconnected") {
+      containersSig = "disconnected";
+      box.innerHTML = '<div class="empty">连接服务器后显示 Docker 容器（需已安装 Docker）。</div>';
+    }
+    return;
+  }
+  if (!dockerOk) {
+    if (containersSig !== "nodocker") {
+      containersSig = "nodocker";
+      box.innerHTML = '<div class="empty">当前服务器未检测到 Docker，请先在左侧部署 Docker 环境。</div>';
+    }
+    return;
+  }
+  const sig = JSON.stringify([st.containers, st.containers_error]);
+  if (sig === containersSig) return;
+  containersSig = sig;
+  if (st.containers_error) {
+    box.innerHTML = '<div class="empty">获取容器列表失败: ' + esc(st.containers_error) + '</div>';
+    return;
+  }
+  if (!st.containers || !st.containers.length) {
+    box.innerHTML = '<div class="empty">暂无容器，点击右上角「部署新容器」创建第一个。</div>';
+    return;
+  }
+  let html = "";
+  for (const c of st.containers) {
+    const state = String(c.state || "").toLowerCase();
+    const cls = state === "running" ? "running" : (state === "exited" || state === "dead" ? "exited" : (state === "paused" || state === "restarting" ? "paused" : ""));
+    const name = esc(c.name);
+    const image = esc(c.image);
+    html += '<div class="ctr-item">' +
+      '<div class="ctr-head"><span class="ctr-name">' + name + '</span>' +
+      '<span class="ctr-state ' + cls + '">' + esc(c.state || "unknown") + '</span>' +
+      '<span class="ctr-image">' + image + '</span></div>' +
+      '<div class="ctr-meta">' + esc(c.status || "") + (c.ports ? ' · 端口 ' + esc(c.ports) : '') + '</div>' +
+      '<div class="ctr-actions">' +
+        '<button data-ctr-act="upgrade" data-name="' + name + '" data-image="' + image + '">升级</button>' +
+        '<button data-ctr-act="replace" data-name="' + name + '" data-image="' + image + '">替换</button>' +
+        '<button data-ctr-act="logs" data-name="' + name + '">日志</button>' +
+        (state === "running"
+          ? '<button data-ctr-act="restart" data-name="' + name + '">重启</button>' +
+            '<button data-ctr-act="stop" data-name="' + name + '">停止</button>'
+          : '<button data-ctr-act="start" data-name="' + name + '">启动</button>') +
+        '<button class="danger" data-ctr-act="rm" data-name="' + name + '">删除</button>' +
+      '</div></div>';
+  }
+  box.innerHTML = html;
+}
+
+function renderSystem(st) {
+  const card = $("sysCard");
+  if (!st.connected || !st.system) {
+    card.innerHTML = '<div class="sys-empty">尚未连接服务器。填写左侧信息后点击「连接」。</div>';
+    return;
+  }
+  const s = st.system;
+  const total = st.deployers.length;
+  const installed = st.deployers.filter((d) => d.installed || d.version).length;
+  const running = st.deployers.filter((d) => d.running === true).length;
+  card.innerHTML =
+    '<div class="sys-title"><span class="dot ok"></span>' + esc(st.target) + '</div>' +
+    '<div class="sys-grid">' +
+      '<div><span>系统</span>' + esc(s.os_name) + '</div>' +
+      '<div><span>主机名</span>' + esc(s.hostname) + '</div>' +
+      '<div><span>架构 / 内核</span>' + esc(s.arch) + ' / ' + esc(s.kernel) + '</div>' +
+      '<div><span>包管理器 / init</span>' + esc(s.pkg) + ' / ' + esc(s.init) + '</div>' +
+      '<div><span>SSH 端口</span>' + (st.ssh_port ? esc(String(st.ssh_port)) : "复查后显示") + '</div>' +
+      '<div><span>已安装环境</span>' + installed + ' / ' + total + (running ? '（' + running + ' 个服务运行中）' : '') + '</div>' +
+    '</div>';
+}
+
+function renderAudit(a) {
+  const sum = $("summary");
+  const box = $("findings");
+  if (!a) {
+    sum.innerHTML = "";
+    box.innerHTML = '<div class="empty">连接后点击「开始复查」，检查监听端口、SSH 配置与防火墙状态。</div>';
+    lastAuditAt = null;
+    return;
+  }
+  const c = a.counts;
+  sum.innerHTML =
+    '<span class="chip pass">' + c.PASS + ' 通过</span>' +
+    '<span class="chip warn">' + c.WARN + ' 警告</span>' +
+    '<span class="chip fail">' + c.FAIL + ' 失败</span>' +
+    '<span class="chip info">' + c.INFO + ' 信息</span>' +
+    '<span class="audit-time">复查于 ' + esc(a.at) + '</span>';
+  let html = "";
+  if (a.notes && a.notes.length) {
+    html += '<div class="notes">' + a.notes.map((n) => "<div>✓ " + esc(n) + "</div>").join("") + "</div>";
+  }
+  if (!a.findings.length) {
+    html += '<div class="empty">暂无复查结果</div>';
+  }
+  for (const f of a.findings) {
+    const lv = String(f.level).toLowerCase();
+    html += '<div class="finding ' + lv + '">' +
+      '<div class="f-head"><span class="badge ' + lv + '">' + esc(f.level) + '</span><span class="f-item">' + esc(f.item) + '</span></div>' +
+      '<div class="f-detail">' + esc(f.detail) + '</div>' +
+      (f.advice ? '<div class="f-advice">→ ' + esc(f.advice) + '</div>' : "") +
+      '</div>';
+  }
+  box.innerHTML = html;
+}
+
+function handleJobDone(job) {
+  if (job.error) {
+    toast(job.title + "失败: " + job.error, "err");
+    return;
+  }
+  if (job.kind === "deploy") {
+    const outs = (job.result && job.result.outcomes) || [];
+    const failed = outs.filter((o) => !o.ok);
+    if (failed.length === 0) toast("部署完成：共 " + outs.length + " 项", "ok");
+    else toast("部署结束：" + (outs.length - failed.length) + " 成功 / " + failed.length + " 失败，详见日志", "warn");
+  } else if (job.kind === "audit") {
+    toast("端口防护复查完成", "ok");
+  } else if (job.kind === "harden") {
+    toast("基础加固完成，已重新复查", "ok");
+  } else if (job.kind === "container") {
+    toast(job.title + "完成", "ok");
+  } else if (job.kind === "containers") {
+    toast("容器列表已刷新", "ok");
+  }
+}
+
+function render(st) {
+  lastState = st;
+  $("ver").textContent = "v" + st.version;
+  appendLogs(st.logs);
+  if (typeof st.log_seq === "number") logSeq = st.log_seq;
+
+  renderProfiles(st);
+  renderDeployers(st);
+  renderSystem(st);
+  renderContainers(st);
+
+  if (st.audit && st.audit.at !== lastAuditAt) {
+    lastAuditAt = st.audit.at;
+    renderAudit(st.audit);
+  } else if (!st.audit && lastAuditAt !== null) {
+    renderAudit(null);
+  }
+
+  const jobRunning = !!(st.job && st.job.running);
+  if (st.job) {
+    if (st.job.id !== activeJobId) { activeJobId = st.job.id; notifiedJobId = null; }
+    if (!st.job.running && notifiedJobId !== st.job.id) {
+      notifiedJobId = st.job.id;
+      handleJobDone(st.job);
+      setTimeout(refresh, 300); // 拉取任务结束后的最新状态
+    }
+  }
+
+  /* 顶栏状态 */
+  const pill = $("connPill");
+  pill.classList.toggle("on", !!st.connected && !jobRunning);
+  pill.classList.toggle("busy", jobRunning || connecting);
+  if (connecting) $("connText").textContent = "连接中 ...";
+  else if (jobRunning) $("connText").textContent = "执行中: " + st.job.title;
+  else if (st.connected) $("connText").textContent = "已连接 " + st.target;
+  else $("connText").textContent = "未连接";
+
+  /* 按钮可用状态 */
+  const locked = connecting || jobRunning;
+  $("connectBtn").disabled = locked;
+  $("connectBtn").textContent = connecting ? "连接中..." : (st.connected ? "重新连接" : "连接");
+  $("disconnectBtn").classList.toggle("hidden", !st.connected);
+  $("disconnectBtn").disabled = locked;
+  $("deployBtn").disabled = !st.connected || locked;
+  $("auditBtn").disabled = !st.connected || locked;
+  $("firewallBtn").disabled = !st.connected || locked;
+  $("sshBtn").disabled = !st.connected || locked;
+  const dockerOk = !!st.docker_installed;
+  $("ctrRefreshBtn").disabled = !st.connected || !dockerOk || locked;
+  $("ctrDeployBtn").disabled = !st.connected || !dockerOk || locked;
+  $("ctrToggleDeploy").disabled = !st.connected || locked;
+  document.querySelectorAll("#ctrList button").forEach((b) => { b.disabled = locked; });
+  $("deployBtn").textContent = jobRunning && st.job.kind === "deploy" ? "部署中..." : "部署所选环境";
+  $("auditBtn").textContent = jobRunning && st.job.kind === "audit" ? "复查中..." : (st.audit ? "重新复查" : "开始复查");
+}
+
+/* ---------------- 轮询 ---------------- */
+async function refresh() {
+  try {
+    const res = await fetch("/api/state?since=" + logSeq);
+    if (!res.ok) return;
+    const st = await res.json();
+    render(st);
+  } catch (e) { /* 服务退出时静默 */ }
+}
+async function poll() {
+  await refresh();
+  pollTimer = setTimeout(poll, 450);
+}
+
+/* ---------------- 表单交互 ---------------- */
+function setAuth(mode) {
+  authMode = mode === "password" ? "password" : "key";
+  document.querySelectorAll("#authSeg button").forEach((b) => b.classList.toggle("active", b.dataset.auth === authMode));
+  $("keyRow").classList.toggle("hidden", authMode !== "key");
+  $("pwdRow").classList.toggle("hidden", authMode !== "password");
+  $("savePwdRow").classList.toggle("hidden", authMode !== "password" || !$("saveProfile").checked);
+}
+
+function fillFromProfile(p) {
+  $("host").value = p.host;
+  $("port").value = p.port;
+  $("user").value = p.user;
+  setAuth(p.auth);
+  if (p.key_path) $("keyPath").value = p.key_path;
+  $("password").value = "";
+  $("password").placeholder = p.has_password ? "已保存密码（留空直接使用）" : "登录密码";
+  $("profileName").value = p.name;
+  $("saveProfile").checked = false;
+  $("profileNameRow").classList.add("hidden");
+  $("savePwdRow").classList.add("hidden");
+}
+
+async function onConnect() {
+  if (connecting) return;
+  const payload = {
+    host: $("host").value.trim(),
+    port: parseInt($("port").value || "22", 10),
+    user: $("user").value.trim() || "root",
+    auth: authMode,
+    key_path: $("keyPath").value.trim(),
+    password: $("password").value || null,
+    sudo_password: $("sudoPassword").value || null,
+    save_profile: $("saveProfile").checked,
+    profile_name: $("profileName").value.trim(),
+    save_password: $("savePassword").checked,
+  };
+  if (!payload.host) { toast("请填写服务器地址", "warn"); return; }
+  if (payload.auth === "password" && !payload.password) {
+    // 允许使用已保存密码：仅当当前选中的配置与表单一致时放行
+    const sel = $("profileSelect").value;
+    const p = lastState && lastState.profiles.find((x) => x.name === sel);
+    if (!(p && p.has_password && p.host === payload.host && p.user === payload.user)) {
+      toast("请输入登录密码", "warn");
+      return;
+    }
+  }
+  connecting = true;
+  if (lastState) render(lastState);
+  try {
+    await api("/api/connect", payload);
+    toast("连接成功", "ok");
+    $("password").value = "";
+    $("saveProfile").checked = false;
+    $("profileNameRow").classList.add("hidden");
+    $("savePwdRow").classList.add("hidden");
+  } catch (e) {
+    toast(e.message, "err");
+  } finally {
+    connecting = false;
+    await refresh();
+  }
+}
+
+async function onDisconnect() {
+  try { await api("/api/disconnect", {}); toast("已断开连接", "info"); }
+  catch (e) { toast(e.message, "err"); }
+  await refresh();
+}
+
+async function onDeploy() {
+  const ids = [...$("deployerList").querySelectorAll("input:checked")].map((i) => i.value);
+  if (!ids.length) { toast("请先勾选要部署的环境", "warn"); return; }
+  const versions = {};
+  $("deployerList").querySelectorAll("select.ver-select").forEach((s) => {
+    versions[s.dataset.id] = s.value;
+  });
+  try {
+    await api("/api/deploy", {
+      ids,
+      mirror: $("mirrorCn").checked ? "cn" : "none",
+      node_major: versions.nodejs || "24",
+      versions,
+    });
+    await refresh();
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function onContainerDeploy() {
+  const payload = {
+    name: $("ctrName").value.trim(),
+    image: $("ctrImage").value.trim(),
+    ports: $("ctrPorts").value.trim(),
+    volumes: $("ctrVolumes").value.trim(),
+    env: $("ctrEnv").value,
+    restart: $("ctrRestart").value,
+    network: $("ctrNetwork").value.trim(),
+  };
+  if (!payload.name || !payload.image) { toast("请填写容器名和镜像", "warn"); return; }
+  try {
+    await api("/api/containers/deploy", payload);
+    toast("已开始部署容器 " + payload.name, "info");
+    await refresh();
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function onContainerAct(act, name, image) {
+  if (act === "logs") {
+    try {
+      const res = await fetch("/api/containers/logs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Token": TOKEN },
+        body: JSON.stringify({ name, tail: 200 }),
+      });
+      let data = null;
+      try { data = await res.json(); } catch (e) { /* ignore */ }
+      if (!res.ok || !data || data.ok === false) throw new Error((data && data.error) || "获取日志失败");
+      $("ctrLogsTitle").textContent = "容器 " + name + " 最近日志（" + (data.at || "") + "）";
+      $("ctrLogs").textContent = (data.text && data.text.length) ? data.text : "（暂无日志输出）";
+      $("ctrLogsBox").classList.remove("hidden");
+      $("ctrLogs").scrollTop = $("ctrLogs").scrollHeight;
+    } catch (e) { toast(e.message, "err"); }
+    return;
+  }
+  if (act === "upgrade") {
+    const input = prompt("升级容器「" + name + "」\n将拉取新镜像并重建容器（保留端口、挂载卷、环境变量等配置；新容器启动失败会自动回滚旧容器）。\n\n输入新镜像（留空 = 拉取当前镜像最新版本；例如 nginx:1.28）:", "");
+    if (input === null) return;
+    if (!confirm("确认升级容器「" + name + "」？\n\n升级期间容器会短暂停止。")) return;
+    try {
+      await api("/api/containers/upgrade", { name, image: input.trim(), force: false });
+      await refresh();
+    } catch (e) { toast(e.message, "err"); }
+    return;
+  }
+  if (act === "replace") {
+    const input = prompt("替换容器「" + name + "」\n将按现有配置重建容器（失败自动回滚）。\n\n输入新镜像（留空 = 保持当前镜像 " + image + "，仅按当前配置重建）:", "");
+    if (input === null) return;
+    if (!confirm("确认替换容器「" + name + "」？\n\n替换期间容器会短暂停止，容器内未挂载的数据会丢失。")) return;
+    try {
+      await api("/api/containers/replace", { name, image: input.trim() });
+      await refresh();
+    } catch (e) { toast(e.message, "err"); }
+    return;
+  }
+  if (act === "rm") {
+    if (!confirm("删除容器「" + name + "」？\n\n将强制停止并删除容器（挂载的卷 / 宿主机目录不会被删除）。")) return;
+  } else if (act === "stop" || act === "restart") {
+    if (!confirm((act === "stop" ? "停止" : "重启") + "容器「" + name + "」？")) return;
+  }
+  try {
+    await api("/api/containers/action", { name, action: act });
+    await refresh();
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function onAudit() {
+  try { await api("/api/audit", {}); await refresh(); }
+  catch (e) { toast(e.message, "err"); }
+}
+
+async function onHarden(kind) {
+  if (kind === "firewall") {
+    const ports = $("allowPorts").value.trim();
+    const msg = "将启用防火墙：默认拒绝入站，仅放行 SSH 端口" + (ports ? " 与额外端口 " + ports : "（未填写额外端口）") + "。\n\n注意：已部署的 Web 服务端口（如 80/443）若未填写会被拦截。确认继续？";
+    if (!confirm(msg)) return;
+    try { await api("/api/harden", { firewall: true, ssh: false, allow_ports: ports }); await refresh(); }
+    catch (e) { toast(e.message, "err"); }
+  } else {
+    const msg = "将加固 SSH：禁止 root 密码登录、MaxAuthTries 4、关闭 X11 转发；\n若检测到 authorized_keys 公钥，会同时关闭密码登录（仅允许密钥）。\n\n请确认当前已有可用的密钥登录方式，否则可能无法再次登录。确认继续？";
+    if (!confirm(msg)) return;
+    try { await api("/api/harden", { firewall: false, ssh: true }); await refresh(); }
+    catch (e) { toast(e.message, "err"); }
+  }
+}
+
+function bindEvents() {
+  $("authSeg").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-auth]");
+    if (btn) setAuth(btn.dataset.auth);
+  });
+  $("profileSelect").addEventListener("change", () => {
+    const name = $("profileSelect").value;
+    if (!name || !lastState) return;
+    const p = lastState.profiles.find((x) => x.name === name);
+    if (p) fillFromProfile(p);
+  });
+  $("deleteProfileBtn").addEventListener("click", async () => {
+    const name = $("profileSelect").value;
+    if (!name) { toast("请先在下拉框中选择要删除的配置", "warn"); return; }
+    if (!confirm("删除已保存的连接配置「" + name + "」？")) return;
+    try {
+      await api("/api/profile/delete", { name });
+      toast("已删除配置: " + name, "ok");
+      $("profileSelect").value = "";
+      profilesSig = "";
+      await refresh();
+    } catch (e) { toast(e.message, "err"); }
+  });
+  $("saveProfile").addEventListener("change", () => {
+    const on = $("saveProfile").checked;
+    $("profileNameRow").classList.toggle("hidden", !on);
+    $("savePwdRow").classList.toggle("hidden", !on || authMode !== "password");
+  });
+  $("connectBtn").addEventListener("click", onConnect);
+  $("disconnectBtn").addEventListener("click", onDisconnect);
+  $("deployBtn").addEventListener("click", onDeploy);
+  $("ctrToggleDeploy").addEventListener("click", () => {
+    const form = $("ctrDeployForm");
+    const open = form.classList.toggle("hidden") === false;
+    $("ctrToggleDeploy").textContent = open ? "收起部署表单" : "部署新容器";
+  });
+  $("ctrRefreshBtn").addEventListener("click", async () => {
+    try { await api("/api/containers/refresh", {}); await refresh(); }
+    catch (e) { toast(e.message, "err"); }
+  });
+  $("ctrDeployBtn").addEventListener("click", onContainerDeploy);
+  $("ctrList").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-ctr-act]");
+    if (btn) onContainerAct(btn.dataset.ctrAct, btn.dataset.name, btn.dataset.image || "");
+  });
+  $("ctrLogsClose").addEventListener("click", () => { $("ctrLogsBox").classList.add("hidden"); });
+  $("auditBtn").addEventListener("click", onAudit);
+  $("firewallBtn").addEventListener("click", () => onHarden("firewall"));
+  $("sshBtn").addEventListener("click", () => onHarden("ssh"));
+  $("clearLogBtn").addEventListener("click", () => { $("logBox").innerHTML = ""; });
+}
+
+(async function init() {
+  bindEvents();
+  setAuth("key");
+  try {
+    const res = await fetch("/api/state?since=0");
+    const st = await res.json();
+    if (st.default_key && !$("keyPath").value) $("keyPath").value = st.default_key;
+    if (st.profiles.length === 0) {
+      $("saveProfile").checked = false;
+    }
+    render(st);
+  } catch (e) { /* ignore */ }
+  poll();
+})();
+</script>
+</body>
+</html>
