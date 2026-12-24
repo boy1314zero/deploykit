@@ -53,6 +53,17 @@ from .ssh import SSHError, SSHSession
 from .system import detect_system
 
 HTML_FILE = Path(__file__).with_name("gui_static") / "index.html"
+_SERVER_FILE = Path(__file__).resolve()
+# 本进程启动时加载的代码版本（服务端文件修改时间）；页面据此判断磁盘上的代码是否已更新但进程未重启
+SERVER_BUILD = int(_SERVER_FILE.stat().st_mtime)
+STALE_HINT = "接口不存在：服务端可能仍在运行旧代码，请关闭并重新启动 DeployKit GUI"
+
+
+def _source_build() -> int:
+    try:
+        return int(_SERVER_FILE.stat().st_mtime)
+    except OSError:
+        return SERVER_BUILD
 
 
 class _LogStream:
@@ -535,7 +546,11 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path in ("/", "/index.html"):
             try:
-                html = HTML_FILE.read_text(encoding="utf-8").replace("__TOKEN__", self.server.token)  # type: ignore[attr-defined]
+                html = (  # type: ignore[attr-defined]
+                    HTML_FILE.read_text(encoding="utf-8")
+                    .replace("__TOKEN__", self.server.token)
+                    .replace("__BUILD__", str(SERVER_BUILD))
+                )
             except OSError:
                 self._send(500, b"index.html missing", "text/plain; charset=utf-8")
                 return
@@ -547,12 +562,14 @@ class Handler(BaseHTTPRequestHandler):
                 since = int(qs.get("since", ["0"])[0] or 0)
             except ValueError:
                 since = 0
-            self._json(self.state.snapshot(since))
+            snap = self.state.snapshot(since)
+            snap["server_build"] = _source_build()
+            self._json(snap)
             return
         if parsed.path == "/favicon.ico":
             self._send(204, b"", "image/x-icon")
             return
-        self._json({"ok": False, "error": "not found"}, 404)
+        self._json({"ok": False, "error": STALE_HINT}, 404)
 
     # ------------------------------------------------------------------ POST
     def do_POST(self) -> None:
@@ -739,7 +756,7 @@ class Handler(BaseHTTPRequestHandler):
             deleted = delete_profile(name) if name else False
             self._json({"ok": deleted, "error": None if deleted else "未找到该连接配置"})
             return
-        self._json({"ok": False, "error": "not found"}, 404)
+        self._json({"ok": False, "error": STALE_HINT}, 404)
 
 
 class GUIServer(ThreadingHTTPServer):

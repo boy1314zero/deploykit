@@ -78,6 +78,9 @@ class TestGuiServer(unittest.TestCase):
         self.assertNotIn("__TOKEN__", html)
         m = re.search(r'const TOKEN = "([^"]+)"', html)
         self.assertEqual(m.group(1), "test-token-123")
+        self.assertNotIn("__BUILD__", html)
+        m = re.search(r'const SERVER_BUILD = Number\("(\d+)"\)', html)
+        self.assertIsNotNone(m)
 
     def test_02_state_initial(self):
         st = self.get_state()
@@ -95,6 +98,8 @@ class TestGuiServer(unittest.TestCase):
         self.assertEqual(node["default_version"], "24")
         self.assertEqual(len(st["auditors"]), 3)
         self.assertIn("log_seq", st)
+        self.assertIsInstance(st["server_build"], int)
+        self.assertGreater(st["server_build"], 0)
 
     def test_03_post_requires_token(self):
         code, data = self.post("/api/connect", {"host": "x"}, token="wrong")
@@ -203,8 +208,20 @@ class TestGuiServer(unittest.TestCase):
     def test_15_not_found(self):
         code, _ = self.request("GET", "/api/nope")
         self.assertEqual(code, 404)
-        code, _ = self.post("/api/nope")
+        code, text = self.request("POST", "/api/nope", {}, token="test-token-123")
         self.assertEqual(code, 404)
+        # 旧版服务端缺少接口时给出“请重启”提示，而不是裸 not found
+        self.assertIn("重新启动 DeployKit GUI", text)
+
+    def test_22_stale_server_hint(self):
+        from deploykit.gui_server import SERVER_BUILD
+
+        code, html = self.request("GET", "/")
+        self.assertIn('id="staleBar"', html)
+        self.assertIn("server_build", html)
+        self.assertIn(f'Number("{SERVER_BUILD}")', html)
+        st = self.get_state()
+        self.assertEqual(st["server_build"], SERVER_BUILD)
 
     def test_16_deploy_rejects_invalid_version(self):
         code, data = self.post("/api/deploy", {"ids": ["docker"], "versions": {"docker": "99"}})
