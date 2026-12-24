@@ -9,6 +9,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -245,6 +246,47 @@ class TestGuiServer(unittest.TestCase):
         code, data = self.post("/api/containers/refresh")
         self.assertFalse(data["ok"])
         self.assertIn("尚未连接", data["error"])
+
+    def test_20_index_has_pick_key_button(self):
+        code, html = self.request("GET", "/")
+        self.assertEqual(code, 200)
+        self.assertIn('id="pickKeyBtn"', html)
+        self.assertIn("/api/pick-key", html)
+
+    def test_21_pick_key_endpoint(self):
+        # 项目目录内的密钥转成相对路径
+        from deploykit.config import PROJECT_ROOT
+
+        key_in_project = str(PROJECT_ROOT / "keys" / "id_ed25519")
+        with patch("deploykit.gui_server.pick_file", return_value=key_in_project) as m:
+            code, data = self.post("/api/pick-key", {"current": ""})
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["path"], "keys/id_ed25519")
+        self.assertEqual(m.call_args.kwargs.get("title"), "选择 SSH 私钥")
+
+        # 项目外路径原样返回
+        external = r"C:\Users\test\.ssh\id_rsa"
+        with patch("deploykit.gui_server.pick_file", return_value=external):
+            code, data = self.post("/api/pick-key", {"current": ""})
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["path"], external)
+
+        # 取消选择
+        with patch("deploykit.gui_server.pick_file", return_value=None):
+            code, data = self.post("/api/pick-key", {})
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["path"], "")
+        self.assertTrue(data.get("cancelled"))
+
+        # 无图形环境报错
+        with patch("deploykit.gui_server.pick_file", side_effect=RuntimeError("没有图形环境")):
+            code, data = self.post("/api/pick-key", {})
+        self.assertFalse(data["ok"])
+        self.assertIn("没有图形环境", data["error"])
+
+        # 缺少令牌被拒绝
+        code, _ = self.request("POST", "/api/pick-key", {}, token=None)
+        self.assertEqual(code, 403)
 
 
 if __name__ == "__main__":

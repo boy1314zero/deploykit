@@ -98,6 +98,7 @@
   .row > * { min-width: 0; }
   .row .grow { flex: 1; }
   .w-port { width: 84px; flex: none; }
+  .pick-btn { flex: none; height: 34px; padding: 0 12px; }
   .check { display: flex; align-items: center; gap: 7px; font-size: 13px; cursor: pointer; user-select: none; }
   .check input { width: 15px; height: 15px; accent-color: var(--accent); }
   .seg { display: inline-flex; background: #eef1f7; border-radius: 9px; padding: 3px; margin-bottom: 10px; }
@@ -264,7 +265,12 @@
         <button type="button" data-auth="password">密码</button>
       </div>
 
-      <label class="field" id="keyRow"><span>私钥路径</span><input type="text" id="keyPath" placeholder="~/.ssh/id_ed25519" autocomplete="off" spellcheck="false"></label>
+      <label class="field" id="keyRow"><span>私钥路径</span>
+        <div class="row">
+          <input type="text" id="keyPath" class="grow" placeholder="~/.ssh/id_ed25519" autocomplete="off" spellcheck="false">
+          <button type="button" id="pickKeyBtn" class="pick-btn" title="打开资源管理器选择私钥文件">选择…</button>
+        </div>
+      </label>
       <label class="field hidden" id="pwdRow"><span>登录密码</span><input type="password" id="password" placeholder="登录密码" autocomplete="new-password"></label>
       <label class="field"><span>sudo 密码（可选，普通用户且非免密 sudo 时填写）</span><input type="password" id="sudoPassword" placeholder="留空则尝试免密 sudo" autocomplete="new-password"></label>
 
@@ -395,6 +401,7 @@ let lastAuditAt = null;
 let activeJobId = null;
 let notifiedJobId = null;
 let connecting = false;
+let pickingKey = false;
 let pollTimer = null;
 
 /* ---------------- API ---------------- */
@@ -690,6 +697,8 @@ function render(st) {
   const locked = connecting || jobRunning;
   $("connectBtn").disabled = locked;
   $("connectBtn").textContent = connecting ? "连接中..." : (st.connected ? "重新连接" : "连接");
+  $("pickKeyBtn").disabled = locked || pickingKey;
+  $("pickKeyBtn").textContent = pickingKey ? "选择中..." : "选择…";
   $("disconnectBtn").classList.toggle("hidden", !st.connected);
   $("disconnectBtn").disabled = locked;
   $("deployBtn").disabled = !st.connected || locked;
@@ -740,6 +749,31 @@ function fillFromProfile(p) {
   $("saveProfile").checked = false;
   $("profileNameRow").classList.add("hidden");
   $("savePwdRow").classList.add("hidden");
+}
+
+async function onPickKey() {
+  if (pickingKey) return;
+  pickingKey = true;
+  if (lastState) render(lastState);
+  try {
+    const res = await fetch("/api/pick-key", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Token": TOKEN },
+      body: JSON.stringify({ current: $("keyPath").value.trim() }),
+    });
+    let data = null;
+    try { data = await res.json(); } catch (e) { /* ignore */ }
+    if (!res.ok || !data || data.ok === false) throw new Error((data && data.error) || ("请求失败: HTTP " + res.status));
+    if (data.path) {
+      $("keyPath").value = data.path;
+      toast("已选择私钥: " + data.path, "ok");
+    }
+  } catch (e) {
+    toast(e.message, "err");
+  } finally {
+    pickingKey = false;
+    if (lastState) render(lastState);
+  }
 }
 
 async function onConnect() {
@@ -922,6 +956,7 @@ function bindEvents() {
     $("profileNameRow").classList.toggle("hidden", !on);
     $("savePwdRow").classList.toggle("hidden", !on || authMode !== "password");
   });
+  $("pickKeyBtn").addEventListener("click", onPickKey);
   $("connectBtn").addEventListener("click", onConnect);
   $("disconnectBtn").addEventListener("click", onDisconnect);
   $("deployBtn").addEventListener("click", onDeploy);

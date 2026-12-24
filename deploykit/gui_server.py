@@ -21,7 +21,18 @@ from urllib.parse import parse_qs, urlparse
 from . import __version__
 from .checks import FAIL, INFO, PASS, WARN, get_auditors
 from .cli import _default_key_path, _parse_ports
-from .config import PLUGIN_DIR, Profile, delete_profile, encode_password, load_profiles, relativize_key_path, upsert_profile
+from .config import (
+    KEYS_DIR,
+    PLUGIN_DIR,
+    Profile,
+    delete_profile,
+    encode_password,
+    load_profiles,
+    relativize_key_path,
+    resolve_key_path,
+    upsert_profile,
+)
+from .picker import pick_file
 from .containers import (
     ACTIONS as CONTAINER_ACTIONS,
     container_action,
@@ -695,6 +706,33 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 tail = 200
             self._json(self.state.fetch_container_logs(name, tail))
+            return
+        if path == "/api/pick-key":
+            current = str(data.get("current") or "").strip()
+            initial = ""
+            if current:
+                try:
+                    parent = Path(resolve_key_path(current)).parent
+                    if parent.is_dir():
+                        initial = str(parent)
+                except Exception:
+                    pass
+            if not initial:
+                if KEYS_DIR.is_dir():
+                    initial = str(KEYS_DIR)
+                else:
+                    ssh_dir = Path.home() / ".ssh"
+                    if ssh_dir.is_dir():
+                        initial = str(ssh_dir)
+            try:
+                selected = pick_file(title="选择 SSH 私钥", initial_dir=initial)
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)})
+                return
+            if not selected:
+                self._json({"ok": True, "path": "", "cancelled": True})
+                return
+            self._json({"ok": True, "path": relativize_key_path(selected)})
             return
         if path == "/api/profile/delete":
             name = str(data.get("name") or "").strip()

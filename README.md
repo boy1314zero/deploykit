@@ -53,7 +53,7 @@ python deploy_gui.py --port 9000 --no-browser
 
 界面流程与命令行一致，五步卡片式布局：
 
-1. **连接服务器**：下拉选择已保存配置或新建；密钥 / 密码切换；可填写 sudo 密码；勾选「连接成功后保存此配置」（密码默认不存，勾选后才以 base64 混淆保存）。连接成功后自动做**环境检测**：系统信息卡片显示发行版/内核/包管理器以及「已安装环境 N / 7（M 个服务运行中）」，日志打印检测摘要
+1. **连接服务器**：下拉选择已保存配置或新建；密钥 / 密码切换；私钥路径可直接填写，也可点右侧「选择…」唤起系统原生文件选择窗口（Windows 使用系统 API 的原生对话框，macOS / Linux 用系统对话框），选完自动填入，项目 `keys\` 内的密钥自动记为相对路径；可填写 sudo 密码；勾选「连接成功后保存此配置」（密码默认不存，勾选后才以 base64 混淆保存）。连接成功后自动做**环境检测**：系统信息卡片显示发行版/内核/包管理器以及「已安装环境 N / 7（M 个服务运行中）」，日志打印检测摘要
 2. **选择部署环境**：每个环境带状态徽标——`已安装 · 运行中`（绿）、`已安装 · 未启动`（黄，部署时会自动启动服务）、`已安装`（无常驻服务，如 Node.js / Python）；未安装的不显示徽标。每个环境条目右侧有版本下拉框（Docker 26/27/28/29、Node 18/20/22/24、Nginx stable/mainline、MySQL 8.0/8.4 LTS/9.7 LTS、Python 3.10–3.14，或保持默认），可同时勾选「使用国内镜像源」；点击「部署所选环境」；已安装的环境会自动跳过安装，只做必要收尾配置
 3. **Docker 容器管理**：连接后若已安装 Docker 自动列出全部容器（状态、镜像、状态描述、端口），支持刷新、部署新容器（容器名/镜像/端口/卷/环境变量/重启策略/网络）、升级（拉新镜像后保留配置重建，失败自动回滚）、替换（按当前配置换镜像重建，失败自动回滚）、查看最近 200 行日志、启动/停止/重启/强制删除
 4. **端口防护复查**：连接后点击「开始复查」，按 `FAIL / WARN / PASS / INFO` 彩色卡片列出结果与修复建议，顶部有汇总计数
@@ -224,6 +224,7 @@ deploykit/
   gui_static/index.html      GUI 前端页面（单文件 HTML/CSS/JS）
   core.py                    部署/复查编排与报告输出
   containers.py              Docker 容器管理：列表/部署/升级/替换/日志/启停删除（安全重建+回滚）
+  picker.py                  本机文件选择对话框（GUI 选择私钥路径；Windows 原生 API / macOS / Linux）
   ssh.py                     SSHSession：密钥/密码认证、sudo 提权、流式输出、文件读写
   system.py                  远端系统探测
   config.py                  数据目录与连接配置持久化（data/profiles.json，密钥路径解析）
@@ -257,3 +258,4 @@ python -m unittest discover -s tests -v
 - `tests/test_inventory.py`：环境盘点（已安装/运行中/未启动/无常驻服务、非 systemd、detect 异常）、`probe_service`、已安装时跳过重复安装（nginx / docker）
 - `tests/test_versions.py`：版本选项声明与校验、Docker/Node/Nginx/MySQL/Python 指定版本安装脚本与失败回退、CLI `--versions` 解析与交互选择、GUI 版本快照与参数透传
 - `tests/test_containers.py`：容器参数校验、inspect 配置还原、部署/升级（含无变化跳过与失败回滚）/替换/启停删除/日志、CLI 子命令解析、GUI 容器接口与日志获取
+- `tests/test_picker.py`：本机文件选择器（Windows 原生 API 符号、Linux zenity/kdialog、macOS 取消与返回、平台分发、超时传播）
