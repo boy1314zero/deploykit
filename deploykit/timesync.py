@@ -89,8 +89,11 @@ def _ntp_note(out: str) -> str:
     return "；".join(notes)
 
 
-def sync_server_time(ctx: DeployContext, now: float | None = None) -> TimeSyncResult:
-    """把远端系统时钟校准为本机当前时间；相差 ≤1 秒时不做修改。"""
+def sync_server_time(ctx: DeployContext, now: float | None = None, write_hwclock: bool = True) -> TimeSyncResult:
+    """把远端系统时钟校准为本机当前时间；相差 ≤1 秒时不做修改。
+
+    write_hwclock=False 时只校准系统时钟，不写硬件时钟（hwclock）。
+    """
     s = ctx.ssh
     mono0 = time.monotonic()
     t0 = time.time() if now is None else float(now)
@@ -130,13 +133,16 @@ date +%s
         raise DeployError(f"设置服务器时间失败（需要 root 或 sudo 权限）: {e}")
     ctx.log(f"已设置服务器系统时间: {utc_txt} UTC")
 
-    hw = s.run(_HWCLOCK_CMD, sudo=True, check=False, quiet=True, timeout=60)
-    hw_tag = ""
-    for line in reversed(hw.out.strip().splitlines()):
-        if line.strip() in ("OK", "FAIL", "MISSING"):
-            hw_tag = line.strip()
-            break
-    hwclock_note = _hwclock_note(hw_tag)
+    if write_hwclock:
+        hw = s.run(_HWCLOCK_CMD, sudo=True, check=False, quiet=True, timeout=60)
+        hw_tag = ""
+        for line in reversed(hw.out.strip().splitlines()):
+            if line.strip() in ("OK", "FAIL", "MISSING"):
+                hw_tag = line.strip()
+                break
+        hwclock_note = _hwclock_note(hw_tag)
+    else:
+        hwclock_note = "未写入硬件时钟（已关闭该选项）"
     ctx.log(f"硬件时钟: {hwclock_note}")
 
     ntp = s.run(_NTP_CMD, sudo=True, check=False, quiet=True, timeout=120)

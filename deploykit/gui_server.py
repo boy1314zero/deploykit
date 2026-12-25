@@ -572,12 +572,12 @@ class AppState:
 
         return self._start_job("harden", "基础加固", fn)
 
-    def start_time_sync(self):
+    def start_time_sync(self, hwclock: bool = True):
         ctx = self.ctx
 
         def fn():
             self.log("info", "开始同步服务器时间（以本机当前时间为准） ...")
-            res = sync_server_time(ctx)
+            res = sync_server_time(ctx, write_hwclock=bool(hwclock))
             if res.changed:
                 self.log("ok", f"服务器时间已同步: 偏差 {res.drift_before:+d} 秒 → {res.drift_after:+d} 秒")
             else:
@@ -720,7 +720,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": ok, "job": info} if ok else {"ok": False, "error": info})
             return
         if path == "/api/sync-time":
-            ok, info = self.state.start_time_sync()
+            ok, info = self.state.start_time_sync(bool(data.get("hwclock", True)))
             self._json({"ok": ok, "job": info} if ok else {"ok": False, "error": info})
             return
         if path == "/api/containers/refresh":

@@ -125,6 +125,17 @@ class TestTimeSync(unittest.TestCase):
         self.assertEqual(res.ntp, "")
         self.assertIn("无需校准", res.summary())
 
+    def test_skip_hwclock_option(self):
+        ssh = FakeSSH(int(NOW) + 90)
+        res = sync_server_time(make_ctx(ssh), now=NOW, write_hwclock=False)
+        self.assertTrue(res.changed)
+        self.assertEqual(ssh.remote_epoch, int(NOW))
+        self.assertIn("未写入硬件时钟", res.hwclock)
+        self.assertFalse(any("hwclock" in cmd for cmd, _ in ssh.run_calls))
+        # NTP 仍会处理
+        self.assertTrue(any("systemd-timesyncd" in cmd for cmd, _ in ssh.run_calls))
+        self.assertIn("未检测到运行中的 NTP 服务", res.ntp)
+
     def test_hwclock_missing_and_fail(self):
         res = sync_server_time(make_ctx(FakeSSH(int(NOW) + 60, hw="MISSING")), now=NOW)
         self.assertIn("未找到 hwclock", res.hwclock)
@@ -164,6 +175,10 @@ class TestTimeSync(unittest.TestCase):
         args = p.parse_args(["time", "-H", "1.2.3.4"])
         self.assertEqual(args.command, "time")
         self.assertEqual(args.host, "1.2.3.4")
+        args = p.parse_args(["synctime", "-H", "1.2.3.4"])
+        self.assertFalse(args.no_hwclock)
+        args = p.parse_args(["synctime", "-H", "1.2.3.4", "--no-hwclock"])
+        self.assertTrue(args.no_hwclock)
 
     def test_cli_cmd_synctime_outputs(self):
         ssh = FakeSSH(int(NOW) + 60)
@@ -175,15 +190,27 @@ class TestTimeSync(unittest.TestCase):
         args = build_parser().parse_args(["synctime", "-H", "1.2.3.4"])
         with patch("deploykit.cli._session_from_args", return_value=ssh), \
                 patch("deploykit.cli.detect_system", return_value=make_ctx(ssh).system), \
-                patch("deploykit.cli.sync_server_time", return_value=res):
+                patch("deploykit.cli.sync_server_time", return_value=res) as m_sync:
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = _cmd_synctime(args)
         self.assertEqual(rc, 0)
         self.assertTrue(ssh.closed)
+        self.assertTrue(m_sync.call_args.kwargs.get("write_hwclock"))
         out = buf.getvalue()
         self.assertIn("服务器时间已同步", out)
         self.assertIn("硬件时钟", out)
+
+        # --no-hwclock：不写硬件时钟
+        args = build_parser().parse_args(["synctime", "-H", "1.2.3.4", "--no-hwclock"])
+        with patch("deploykit.cli._session_from_args", return_value=FakeSSH(0)), \
+                patch("deploykit.cli.detect_system", return_value=make_ctx(ssh).system), \
+                patch("deploykit.cli.sync_server_time", return_value=res) as m_sync:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = _cmd_synctime(args)
+        self.assertEqual(rc, 0)
+        self.assertIs(m_sync.call_args.kwargs.get("write_hwclock"), False)
 
         # JSON 模式
         args = build_parser().parse_args(["synctime", "-H", "1.2.3.4", "--json"])

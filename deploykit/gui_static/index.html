@@ -386,10 +386,11 @@
           <button id="timeSyncBtn" disabled title="以本机当前时间为准校准服务器系统时钟">同步服务器时间</button>
         </div>
       </div>
+      <label class="check" style="margin: 10px 0 4px;"><input type="checkbox" id="timeHwclock" checked> 同步时同时写入硬件时钟（hwclock --systohc，可选；取消勾选则只校准系统时钟）</label>
       <p class="hint">
         防火墙：默认拒绝入站，仅放行 SSH 端口与上面填写的业务端口（Debian 系用 ufw，RHEL 系用 firewalld）。<br>
         SSH 加固：写入 <code>99-deploykit-hardening.conf</code>（禁止 root 密码登录、MaxAuthTries 4、关闭 X11 转发）；确认存在 authorized_keys 公钥后关闭密码登录；<code>sshd -t</code> 校验失败自动回滚。加固后自动重新复查。<br>
-        时间同步：以本机当前时间为准校准服务器系统时钟（时区保持不变），并尝试写入硬件时钟（hwclock）；若服务器上运行着 NTP / chrony / timesyncd 会重启它继续自动校时。修改时间需要 root 或 sudo 权限。
+        时间同步：以本机当前时间为准校准服务器系统时钟（时区保持不变）；勾选上面的复选框时还会写入硬件时钟（hwclock）；若服务器上运行着 NTP / chrony / timesyncd 会重启它继续自动校时。修改时间需要 root 或 sudo 权限。
       </p>
     </section>
 
@@ -1001,11 +1002,13 @@ async function onTimeSync() {
   const pad = (n) => String(n).padStart(2, "0");
   const local = now.getFullYear() + "-" + pad(now.getMonth() + 1) + "-" + pad(now.getDate()) + " "
     + pad(now.getHours()) + ":" + pad(now.getMinutes()) + ":" + pad(now.getSeconds());
+  const hwclock = $("timeHwclock").checked;
   const msg = "将把服务器系统时间校准为本机当前时间：" + local + "（本机时间）。\n\n"
-    + "同时会尝试写入硬件时钟（hwclock），并重启正在运行的 NTP / chrony / timesyncd 服务继续自动校时。\n"
+    + (hwclock ? "同时写入硬件时钟（hwclock --systohc）。\n" : "不写入硬件时钟（未勾选该选项）。\n")
+    + "并重启正在运行的 NTP / chrony / timesyncd 服务继续自动校时。\n"
     + "修改系统时间需要 root 或 sudo 权限，且以本机时间为准（请确保本机时间准确）。确认继续？";
   if (!confirm(msg)) return;
-  try { await api("/api/sync-time", {}); await refresh(); }
+  try { await api("/api/sync-time", { hwclock: hwclock }); await refresh(); }
   catch (e) { toast(e.message, "err"); }
 }
 

@@ -57,7 +57,7 @@ python deploy_gui.py --port 9000 --no-browser
 2. **选择部署环境**：每个环境带状态徽标——`已安装 · 运行中`（绿）、`已安装 · 未启动`（黄，部署时会自动启动服务）、`已安装`（无常驻服务，如 Node.js / Python）；未安装的不显示徽标。每个环境条目右侧有版本下拉框（Docker 26/27/28/29、Node 18/20/22/24、Nginx stable/mainline、MySQL 8.0/8.4 LTS/9.7 LTS、Python 3.10–3.14，或保持默认），可同时勾选「使用国内镜像源」；点击「部署所选环境」；已安装的环境会自动跳过安装，只做必要收尾配置
 3. **Docker 容器管理**：连接后若已安装 Docker 自动列出全部容器（状态、镜像、状态描述、端口），支持刷新、部署新容器（容器名/镜像/端口/卷/环境变量/重启策略/网络）、升级（拉新镜像后保留配置重建，失败自动回滚）、替换（按当前配置换镜像重建，失败自动回滚）、查看最近 200 行日志、启动/停止/重启/强制删除
 4. **端口防护复查**：连接后点击「开始复查」，按 `FAIL / WARN / PASS / INFO` 彩色卡片列出结果与修复建议，顶部有汇总计数
-5. **基础加固（可选）**：「防火墙基线加固」「SSH 加固」「同步服务器时间」按钮，加固/改时间前弹出确认说明，加固完成后自动重新复查；下方是实时滚动的运行日志（含远端命令输出）。时间同步以**本机当前时间**为准校准服务器系统时钟（时区不变），相差 ≤1 秒时跳过，之后尝试 `hwclock --systohc` 写入硬件时钟并重启正在运行的 NTP / chrony / timesyncd 服务继续自动校时
+5. **基础加固（可选）**：「防火墙基线加固」「SSH 加固」「同步服务器时间」按钮，加固/改时间前弹出确认说明，加固完成后自动重新复查；下方是实时滚动的运行日志（含远端命令输出）。时间同步以**本机当前时间**为准校准服务器系统时钟（时区不变），相差 ≤1 秒时跳过；「同步时同时写入硬件时钟（hwclock）」复选框默认勾选，取消后只校准系统时钟不写硬件时钟；随后重启正在运行的 NTP / chrony / timesyncd 服务继续自动校时
 
 说明：
 
@@ -107,8 +107,9 @@ python deploy.py audit -H 203.0.113.10 -u root --json
 # 加固时同时关闭 SSH 密码登录（需已配置公钥）
 python deploy.py run -H 203.0.113.10 -e nginx --fix --allow-ports 80,443 --harden-ssh
 
-# 以本机当前时间为准校准服务器系统时间（并写入硬件时钟）
+# 以本机当前时间为准校准服务器系统时间（默认同时写入硬件时钟；--no-hwclock 只校准系统时钟）
 python deploy.py synctime -H 203.0.113.10 -u root
+python deploy.py synctime -H 203.0.113.10 -u root --no-hwclock
 python deploy.py time -H 203.0.113.10 -u root --json
 
 # 查看可用部署器/复查项、管理已保存连接
@@ -266,4 +267,4 @@ python -m unittest discover -s tests -v
 - `tests/test_containers.py`：容器参数校验、inspect 配置还原、部署/升级（含无变化跳过与失败回滚）/替换/启停删除/日志、CLI 子命令解析、GUI 容器接口与日志获取
 - `tests/test_picker.py`：本机文件选择器（Windows 原生 API 符号、Linux zenity/kdialog、macOS 取消与返回、平台分发、超时传播）
 - `tests/test_system.py`：主机资源采集脚本、`/proc/meminfo` 与 `df -Pk /` 解析、占用百分比与摘要文本、只读调用参数
-- `tests/test_timesync.py`：服务器时间同步（偏快/偏慢校准、≤1 秒跳过、hwclock 缺失与失败、NTP 重启结果、sudo 失败报错、CLI `synctime`/`time` 与 `--json` 输出）
+- `tests/test_timesync.py`：服务器时间同步（偏快/偏慢校准、≤1 秒跳过、hwclock 开关/缺失/失败、NTP 重启结果、sudo 失败报错、CLI `synctime`/`time`、`--no-hwclock` 与 `--json` 输出）

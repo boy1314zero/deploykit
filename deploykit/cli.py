@@ -418,8 +418,9 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--force", action="store_true", help="upgrade 时镜像未变化也强制重建")
 
     sub.add_parser("list", help="列出可用部署器与复查项")
-    pt = sub.add_parser("synctime", aliases=["time"], help="以本机当前时间为准校准服务器系统时间（并写入硬件时钟）")
+    pt = sub.add_parser("synctime", aliases=["time"], help="以本机当前时间为准校准服务器系统时间（可选写入硬件时钟）")
     _add_conn_args(pt, with_deploy=False, audit_opts=False)
+    pt.add_argument("--no-hwclock", action="store_true", help="只校准系统时钟，不写入硬件时钟（hwclock）")
     pp = sub.add_parser("profiles", help="查看或删除已保存的连接")
     pp.add_argument("action", nargs="?", default="list", choices=["list", "rm"])
     pp.add_argument("name", nargs="?")
@@ -706,7 +707,7 @@ def _cmd_synctime(args) -> int:
     try:
         system = detect_system(session)
         ctx = DeployContext(ssh=session, system=system, options={}, log=ui.info)
-        res = sync_server_time(ctx)
+        res = sync_server_time(ctx, write_hwclock=not getattr(args, "no_hwclock", False))
         if args.json:
             import json
 

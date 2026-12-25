@@ -294,6 +294,7 @@ class TestGuiServer(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn('id="timeSyncBtn"', html)
         self.assertIn("/api/sync-time", html)
+        self.assertIn('id="timeHwclock"', html)
 
         # 未连接时拒绝
         code, data = self.post("/api/sync-time")
@@ -316,6 +317,13 @@ class TestGuiServer(unittest.TestCase):
             self.assertTrue(data["ok"], data)
             job, st = self.wait_job()
             self.assertEqual(m.call_count, 1)
+            self.assertTrue(m.call_args.kwargs.get("write_hwclock"))
+            # 取消勾选硬件时钟
+            code, data = self.post("/api/sync-time", {"hwclock": False})
+            self.assertTrue(data["ok"], data)
+            job, st = self.wait_job()
+            self.assertEqual(m.call_count, 2)
+            self.assertIs(m.call_args.kwargs.get("write_hwclock"), False)
         self.assertEqual(job["kind"], "timesync")
         self.assertIsNone(job["error"])
         self.assertTrue(job["result"]["changed"])
