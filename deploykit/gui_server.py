@@ -51,6 +51,7 @@ from .deployers import DeployContext, get_deployer, get_deployers, inspect_all
 from .hardening import apply_firewall_baseline, apply_ssh_hardening
 from .ssh import SSHError, SSHSession
 from .system import collect_resources, detect_system
+from .timesync import sync_server_time
 
 HTML_FILE = Path(__file__).with_name("gui_static") / "index.html"
 STATS_INTERVAL = 3.0  # 资源占用（内存 / 磁盘）采样间隔（秒）
@@ -571,6 +572,20 @@ class AppState:
 
         return self._start_job("harden", "基础加固", fn)
 
+    def start_time_sync(self):
+        ctx = self.ctx
+
+        def fn():
+            self.log("info", "开始同步服务器时间（以本机当前时间为准） ...")
+            res = sync_server_time(ctx)
+            if res.changed:
+                self.log("ok", f"服务器时间已同步: 偏差 {res.drift_before:+d} 秒 → {res.drift_after:+d} 秒")
+            else:
+                self.log("info", f"服务器时间与本机一致（偏差 {res.drift_before:+d} 秒），无需校准")
+            return res.as_dict()
+
+        return self._start_job("timesync", "同步服务器时间", fn)
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "DeployKitGUI/" + __version__
@@ -702,6 +717,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             ports = _parse_ports(str(data.get("allow_ports") or ""))
             ok, info = self.state.start_harden(firewall, ssh, ports)
+            self._json({"ok": ok, "job": info} if ok else {"ok": False, "error": info})
+            return
+        if path == "/api/sync-time":
+            ok, info = self.state.start_time_sync()
             self._json({"ok": ok, "job": info} if ok else {"ok": False, "error": info})
             return
         if path == "/api/containers/refresh":

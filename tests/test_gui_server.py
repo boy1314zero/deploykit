@@ -287,6 +287,41 @@ class TestGuiServer(unittest.TestCase):
         self.assertIn("res-bar", html)
         self.assertIn("fmtKb", html)
 
+    def test_25_sync_time_endpoint(self):
+        from deploykit.timesync import TimeSyncResult
+
+        code, html = self.request("GET", "/")
+        self.assertEqual(code, 200)
+        self.assertIn('id="timeSyncBtn"', html)
+        self.assertIn("/api/sync-time", html)
+
+        # 未连接时拒绝
+        code, data = self.post("/api/sync-time")
+        self.assertFalse(data["ok"])
+        self.assertIn("尚未连接", data["error"])
+
+        code, data = self.post(
+            "/api/connect",
+            {"host": "127.0.0.1", "port": self.ssh.port, "user": "root", "auth": "password", "password": "secret"},
+        )
+        self.assertTrue(data["ok"], data)
+        fake = TimeSyncResult(
+            target_epoch=1800000000, before_epoch=1800000120, after_epoch=1800000000,
+            drift_before=120, drift_after=0, timezone="UTC", changed=True,
+            hwclock="已写入硬件时钟（hwclock --systohc）",
+            ntp="未检测到运行中的 NTP 服务（本次为手动校时）",
+        )
+        with patch("deploykit.gui_server.sync_server_time", return_value=fake) as m:
+            code, data = self.post("/api/sync-time")
+            self.assertTrue(data["ok"], data)
+            job, st = self.wait_job()
+            self.assertEqual(m.call_count, 1)
+        self.assertEqual(job["kind"], "timesync")
+        self.assertIsNone(job["error"])
+        self.assertTrue(job["result"]["changed"])
+        self.assertEqual(job["result"]["drift_before"], 120)
+        self.assertTrue(any("服务器时间已同步" in l["text"] for l in st["logs"]))
+
     def test_16_deploy_rejects_invalid_version(self):
         code, data = self.post("/api/deploy", {"ids": ["docker"], "versions": {"docker": "99"}})
         self.assertEqual(code, 200)

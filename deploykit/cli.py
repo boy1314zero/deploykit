@@ -36,6 +36,7 @@ from .deployers import DeployContext, get_deployer, get_deployers, inspect_all
 from .hardening import apply_firewall_baseline, apply_ssh_hardening
 from .ssh import SSHError, SSHSession
 from .system import collect_resources, detect_system
+from .timesync import sync_server_time
 
 
 # ====================================================================== 工具函数
@@ -417,6 +418,8 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--force", action="store_true", help="upgrade 时镜像未变化也强制重建")
 
     sub.add_parser("list", help="列出可用部署器与复查项")
+    pt = sub.add_parser("synctime", aliases=["time"], help="以本机当前时间为准校准服务器系统时间（并写入硬件时钟）")
+    _add_conn_args(pt, with_deploy=False, audit_opts=False)
     pp = sub.add_parser("profiles", help="查看或删除已保存的连接")
     pp.add_argument("action", nargs="?", default="list", choices=["list", "rm"])
     pp.add_argument("name", nargs="?")
@@ -694,6 +697,39 @@ def _cmd_containers(args) -> int:
         session.close()
 
 
+# ====================================================================== 时间同步
+def _cmd_synctime(args) -> int:
+    printer = ui.StreamPrinter(enabled=not args.quiet and not args.json)
+    session = _session_from_args(args, printer, json_mode=args.json)
+    if session is None:
+        return 1
+    try:
+        system = detect_system(session)
+        ctx = DeployContext(ssh=session, system=system, options={}, log=ui.info)
+        res = sync_server_time(ctx)
+        if args.json:
+            import json
+
+            print(json.dumps(res.as_dict(), ensure_ascii=False, indent=2))
+        else:
+            ui.ok(res.summary())
+            if res.hwclock:
+                ui.info(f"硬件时钟: {res.hwclock}")
+            if res.ntp:
+                ui.info(f"NTP: {res.ntp}")
+        return 0
+    except Exception as e:
+        if args.json:
+            import json
+
+            print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False, indent=2))
+        else:
+            ui.err(str(e))
+        return 1
+    finally:
+        session.close()
+
+
 # ====================================================================== 其他子命令
 def _cmd_list() -> int:
     print(ui.c("可用部署器（deployers）:", "bold"))
@@ -753,5 +789,7 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_run(args, audit_only=True)
     if args.command in ("containers", "docker"):
         return _cmd_containers(args)
+    if args.command in ("synctime", "time"):
+        return _cmd_synctime(args)
     parser.print_help()
     return 0
