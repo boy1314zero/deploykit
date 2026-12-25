@@ -35,7 +35,7 @@ from .core import print_findings, run_auditors, run_deployers, summarize
 from .deployers import DeployContext, get_deployer, get_deployers, inspect_all
 from .hardening import apply_firewall_baseline, apply_ssh_hardening
 from .ssh import SSHError, SSHSession
-from .system import detect_system
+from .system import collect_resources, detect_system
 
 
 # ====================================================================== 工具函数
@@ -193,6 +193,11 @@ def _print_system(ctx: DeployContext) -> None:
     sysinfo = ctx.system
     ui.ok(f"系统: {sysinfo.summary()}")
     print(f"    主机名: {sysinfo.hostname}  |  发行版 ID: {sysinfo.distro_id} {sysinfo.version_id}")
+    try:
+        stats = collect_resources(ctx.ssh)
+        print(f"    资源: {stats.summary()}")
+    except Exception as e:  # 资源读取失败不影响后续流程
+        print(f"    资源: 读取失败（{e}）")
 
 
 def _probe_label(p: dict) -> str:

@@ -155,6 +155,15 @@
   .sys-grid > div { font-size: 13px; }
   .sys-grid span { display: block; font-size: 11.5px; color: var(--muted); margin-bottom: 1px; }
   .sys-empty { color: var(--muted); font-size: 13px; }
+  .sys-grid .res { min-width: 200px; }
+  .res-line { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 13px; }
+  .res-line b { font-weight: 600; }
+  .res-line i { font-style: normal; font-size: 12px; color: var(--muted); }
+  .res-bar { height: 6px; border-radius: 4px; background: #e6ebf5; overflow: hidden; margin-top: 5px; }
+  .res-bar em { display: block; height: 100%; border-radius: 4px; background: #22c55e; transition: width .4s ease; }
+  .res-bar.warn em { background: #f59e0b; }
+  .res-bar.danger em { background: #ef4444; }
+  .res-sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
 
   /* ---------- 容器管理 ---------- */
   .ctr-form { background: #f8faff; border: 1px solid var(--border); border-radius: 11px; padding: 12px 12px 4px; margin-bottom: 12px; }
@@ -592,6 +601,27 @@ function renderContainers(st) {
   box.innerHTML = html;
 }
 
+function fmtKb(kb) {
+  const n = Math.max(Number(kb) || 0, 0);
+  if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + " GB";
+  if (n >= 1024) return (n / 1024).toFixed(1) + " MB";
+  return Math.round(n) + " KB";
+}
+
+function resCell(label, usedKb, totalKb, pct, extra) {
+  if (!totalKb) {
+    return '<div class="res"><span>' + label + '</span><div class="res-line"><b>—</b><i>暂无数据</i></div></div>';
+  }
+  const p = Math.max(0, Math.min(100, Number(pct) || 0));
+  const cls = p >= 90 ? "danger" : (p >= 75 ? "warn" : "");
+  const pctText = (Math.round(p * 10) / 10) + "%";
+  return '<div class="res"><span>' + label + '</span>' +
+    '<div class="res-line"><b>' + fmtKb(usedKb) + ' / ' + fmtKb(totalKb) + '</b><i>' + pctText + '</i></div>' +
+    '<div class="res-bar ' + cls + '"><em style="width:' + p + '%"></em></div>' +
+    (extra ? '<div class="res-sub">' + extra + '</div>' : '') +
+    '</div>';
+}
+
 function renderSystem(st) {
   const card = $("sysCard");
   if (!st.connected || !st.system) {
@@ -602,6 +632,22 @@ function renderSystem(st) {
   const total = st.deployers.length;
   const installed = st.deployers.filter((d) => d.installed || d.version).length;
   const running = st.deployers.filter((d) => d.running === true).length;
+  const rs = st.stats;
+  let resHtml;
+  if (rs) {
+    const swap = rs.swap_total_kb > 0
+      ? "Swap " + fmtKb(rs.swap_used_kb) + " / " + fmtKb(rs.swap_total_kb) + "（" + (Math.round(Number(rs.swap_percent) || 0)) + "%）"
+      : "";
+    resHtml =
+      resCell("运行内存", rs.mem_used_kb, rs.mem_total_kb, rs.mem_percent, swap) +
+      resCell("存储（" + esc(rs.disk_mount || "/") + " 分区）", rs.disk_used_kb, rs.disk_total_kb, rs.disk_percent, "");
+  } else if (st.stats_error) {
+    resHtml = '<div class="res"><span>运行内存 / 存储</span><div class="res-line"><b>读取失败</b><i>' + esc(st.stats_error) + '</i></div></div>';
+  } else if (st.stats === undefined) {
+    resHtml = '<div class="res"><span>运行内存 / 存储</span><div class="res-line"><b>—</b><i>服务端版本过旧，重启 GUI 后显示</i></div></div>';
+  } else {
+    resHtml = '<div class="res"><span>运行内存 / 存储</span><div class="res-line"><b>读取中…</b></div></div>';
+  }
   card.innerHTML =
     '<div class="sys-title"><span class="dot ok"></span>' + esc(st.target) + '</div>' +
     '<div class="sys-grid">' +
@@ -611,6 +657,7 @@ function renderSystem(st) {
       '<div><span>包管理器 / init</span>' + esc(s.pkg) + ' / ' + esc(s.init) + '</div>' +
       '<div><span>SSH 端口</span>' + (st.ssh_port ? esc(String(st.ssh_port)) : "复查后显示") + '</div>' +
       '<div><span>已安装环境</span>' + installed + ' / ' + total + (running ? '（' + running + ' 个服务运行中）' : '') + '</div>' +
+      resHtml +
     '</div>';
 }
 

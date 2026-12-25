@@ -223,6 +223,70 @@ class TestGuiServer(unittest.TestCase):
         st = self.get_state()
         self.assertEqual(st["server_build"], SERVER_BUILD)
 
+    def test_23_host_stats_sampler(self):
+        from deploykit.system import ResourceStats
+
+        st = self.get_state()
+        self.assertIn("stats", st)
+        self.assertIn("stats_error", st)
+        self.assertIn("stats_at", st)
+        if not st["connected"]:
+            code, data = self.post(
+                "/api/connect",
+                {"host": "127.0.0.1", "port": self.ssh.port, "user": "root", "auth": "password", "password": "secret"},
+            )
+            self.assertTrue(data["ok"], data)
+
+        fake = ResourceStats(
+            mem_total_kb=8 * 1024 * 1024,
+            mem_available_kb=5 * 1024 * 1024,
+            swap_total_kb=2 * 1024 * 1024,
+            swap_free_kb=1536 * 1024,
+            disk_total_kb=40 * 1024 * 1024,
+            disk_used_kb=12 * 1024 * 1024,
+            disk_avail_kb=28 * 1024 * 1024,
+            disk_mount="/",
+        )
+        self.state.stats_interval = 0.2
+        with patch("deploykit.gui_server.collect_resources", return_value=fake) as m:
+            # 重新连接以启动新的采样线程（采样间隔在启动时读取）
+            code, data = self.post(
+                "/api/connect",
+                {"host": "127.0.0.1", "port": self.ssh.port, "user": "root", "auth": "password", "password": "secret"},
+            )
+            self.assertTrue(data["ok"], data)
+            deadline = time.time() + 5
+            st = None
+            while time.time() < deadline:
+                st = self.get_state()
+                if st["stats"]:
+                    break
+                time.sleep(0.05)
+            self.assertGreaterEqual(m.call_count, 1)
+        self.assertIsNotNone(st["stats"], st.get("stats_error"))
+        s = st["stats"]
+        self.assertEqual(s["mem_total_kb"], 8 * 1024 * 1024)
+        self.assertEqual(s["mem_used_kb"], 3 * 1024 * 1024)
+        self.assertAlmostEqual(s["mem_percent"], 37.5)
+        self.assertEqual(s["swap_used_kb"], 512 * 1024)
+        self.assertAlmostEqual(s["disk_percent"], 30.0)
+        self.assertEqual(s["disk_mount"], "/")
+        self.assertIsNone(st["stats_error"])
+        self.assertGreater(st["stats_at"], 0)
+        # 断开后清空资源数据并停止采样
+        code, data = self.post("/api/disconnect")
+        self.assertTrue(data["ok"])
+        st = self.get_state()
+        self.assertIsNone(st["stats"])
+        self.assertEqual(st["stats_at"], 0)
+
+    def test_24_index_has_resource_bars(self):
+        code, html = self.request("GET", "/")
+        self.assertEqual(code, 200)
+        self.assertIn("运行内存", html)
+        self.assertIn("res-bar", html)
+        self.assertIn("fmtKb", html)
+
     def test_16_deploy_rejects_invalid_version(self):
         code, data = self.post("/api/deploy", {"ids": ["docker"], "versions": {"docker": "99"}})
         self.assertEqual(code, 200)

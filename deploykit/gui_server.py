@@ -50,9 +50,10 @@ from .core import run_auditors, run_deployers, summarize
 from .deployers import DeployContext, get_deployer, get_deployers, inspect_all
 from .hardening import apply_firewall_baseline, apply_ssh_hardening
 from .ssh import SSHError, SSHSession
-from .system import detect_system
+from .system import collect_resources, detect_system
 
 HTML_FILE = Path(__file__).with_name("gui_static") / "index.html"
+STATS_INTERVAL = 3.0  # 资源占用（内存 / 磁盘）采样间隔（秒）
 _SERVER_FILE = Path(__file__).resolve()
 # 本进程启动时加载的代码版本（服务端文件修改时间）；页面据此判断磁盘上的代码是否已更新但进程未重启
 SERVER_BUILD = int(_SERVER_FILE.stat().st_mtime)
@@ -100,6 +101,13 @@ class AppState:
         self.containers: list[dict] = []
         self.containers_error: str | None = None
         self.container_logs: dict | None = None
+        # 资源占用（内存 / 磁盘）由后台线程定期采样，避免阻塞状态快照
+        self.stats: dict | None = None
+        self.stats_error: str | None = None
+        self.stats_at: float = 0.0
+        self.stats_interval: float = STATS_INTERVAL
+        self._stats_stop: threading.Event | None = None
+        self._stats_thread: threading.Thread | None = None
         self.stream = _LogStream(self)
 
     # ------------------------------------------------------------------ 日志
@@ -145,6 +153,9 @@ class AppState:
                 "connected": connected,
                 "target": target,
                 "system": system,
+                "stats": dict(self.stats) if self.stats else None,
+                "stats_error": self.stats_error,
+                "stats_at": self.stats_at,
                 "ssh_port": ssh_port,
                 "deployers": [
                     {
@@ -187,6 +198,7 @@ class AppState:
 
     # ------------------------------------------------------------------ 连接管理
     def disconnect(self) -> None:
+        self._stop_stats_sampler()
         with self.lock:
             s = self.session
             self.session = None
@@ -196,11 +208,52 @@ class AppState:
             self.containers = []
             self.containers_error = None
             self.container_logs = None
+            self.stats = None
+            self.stats_error = None
+            self.stats_at = 0.0
         if s is not None:
             try:
                 s.close()
             except Exception:
                 pass
+
+    # ------------------------------------------------------------------ 资源采样
+    def _start_stats_sampler(self) -> None:
+        self._stop_stats_sampler()
+        stop = threading.Event()
+        self._stats_stop = stop
+        t = threading.Thread(target=self._stats_loop, args=(stop,), daemon=True, name="deploykit-stats")
+        self._stats_thread = t
+        t.start()
+
+    def _stop_stats_sampler(self) -> None:
+        stop = self._stats_stop
+        self._stats_stop = None
+        if stop is not None:
+            stop.set()
+
+    def _stats_loop(self, stop: threading.Event) -> None:
+        interval = max(float(self.stats_interval or STATS_INTERVAL), 0.1)
+        while not stop.is_set():
+            with self.lock:
+                session = self.session
+                busy = self._job_running()
+            if session is None:
+                break
+            if not busy:
+                try:
+                    stats = collect_resources(session)
+                except Exception as e:
+                    with self.lock:
+                        if self.session is session:
+                            self.stats_error = str(e)
+                else:
+                    with self.lock:
+                        if self.session is session:
+                            self.stats = stats.as_dict()
+                            self.stats_error = None
+                            self.stats_at = time.time()
+            stop.wait(interval)
 
     def _job_running(self) -> bool:
         return bool(self.job and self.job.get("running"))
@@ -268,6 +321,9 @@ class AppState:
             self.ctx = ctx
             self.detect = {}
             self.audit = None
+            self.stats = None
+            self.stats_error = None
+            self.stats_at = 0.0
 
         self.log("info", "正在探测已安装环境 ...")
         probes = {p["id"]: p for p in inspect_all(ctx)}
@@ -297,6 +353,7 @@ class AppState:
                 prof.password_enc = encode_password(password)
             upsert_profile(prof)
             self.log("ok", f"已保存连接配置: {name}")
+        self._start_stats_sampler()
         return {"ok": True}
 
     # ------------------------------------------------------------------ 后台任务
