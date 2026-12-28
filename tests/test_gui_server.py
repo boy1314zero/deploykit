@@ -288,6 +288,10 @@ class TestGuiServer(unittest.TestCase):
         self.assertIn("运行内存", html)
         self.assertIn("res-bar", html)
         self.assertIn("fmtKb", html)
+        self.assertIn("CPU 负载", html)
+        self.assertIn("运行时长", html)
+        self.assertIn("fmtUptime", html)
+        self.assertIn("cpuCell", html)
 
     def test_25_sync_time_endpoint(self):
         from deploykit.timesync import TimeSyncResult

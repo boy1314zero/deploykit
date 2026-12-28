@@ -16,6 +16,11 @@ DISK_TOTAL=41152736
 DISK_USED=12582912
 DISK_AVAIL=28569824
 DISK_MOUNT=/
+LOAD1=0.52
+LOAD5=0.48
+LOAD15=0.45
+CPU_CORES=4
+UPTIME=93784
 """
 
 
@@ -51,21 +56,32 @@ class TestResourceStats(unittest.TestCase):
         self.assertEqual(s.disk_mount, "/")
         # df 口径：used / (used + avail)
         self.assertAlmostEqual(s.disk_percent, 30.6, places=1)
+        self.assertAlmostEqual(s.load1, 0.52)
+        self.assertAlmostEqual(s.load5, 0.48)
+        self.assertAlmostEqual(s.load15, 0.45)
+        self.assertEqual(s.cpu_cores, 4)
+        self.assertAlmostEqual(s.load_percent, 13.0, places=1)
+        self.assertEqual(s.uptime_sec, 93784)
 
     def test_parse_empty_and_garbage(self):
-        for text in ("", "nothing here", "MEM_TOTAL=abc\nDISK_USED=-5\nDISK_MOUNT=\n"):
+        for text in ("", "nothing here", "MEM_TOTAL=abc\nDISK_USED=-5\nDISK_MOUNT=\nLOAD1=oops\nUPTIME=-3\n"):
             s = parse_resource_stats(text)
             self.assertEqual(s.mem_total_kb, 0)
             self.assertEqual(s.mem_used_kb, 0)
             self.assertEqual(s.mem_percent, 0.0)
             self.assertEqual(s.disk_percent, 0.0)
             self.assertEqual(s.disk_mount, "/")
+            self.assertEqual(s.load1, 0.0)
+            self.assertEqual(s.cpu_cores, 0)
+            self.assertEqual(s.load_percent, 0.0)
+            self.assertEqual(s.uptime_sec, 0)
 
     def test_zero_totals_do_not_divide_by_zero(self):
         s = ResourceStats()
         self.assertEqual(s.mem_percent, 0.0)
         self.assertEqual(s.swap_percent, 0.0)
         self.assertEqual(s.disk_percent, 0.0)
+        self.assertEqual(s.load_percent, 0.0)
         self.assertEqual(s.summary(), "资源占用未知")
 
     def test_disk_percent_fallback_to_total(self):
@@ -77,6 +93,16 @@ class TestResourceStats(unittest.TestCase):
         text = s.summary()
         self.assertIn("内存 3.9 GB / 7.8 GB（50%）", text)
         self.assertIn("存储 / 12.0 GB / 39.2 GB（31%）", text)
+        self.assertIn("CPU 负载 0.52 / 0.48 / 0.45（4 核）", text)
+        self.assertIn("运行 1 天 2 小时", text)
+
+    def test_uptime_format(self):
+        from deploykit.system import _fmt_uptime
+
+        self.assertEqual(_fmt_uptime(0), "未知")
+        self.assertEqual(_fmt_uptime(59), "0 分")
+        self.assertEqual(_fmt_uptime(3600 + 5 * 60), "1 小时 5 分")
+        self.assertEqual(_fmt_uptime(86400 * 3 + 3600 * 4 + 60), "3 天 4 小时")
 
     def test_as_dict_contains_derived_fields(self):
         d = parse_resource_stats(SAMPLE).as_dict()
@@ -84,9 +110,13 @@ class TestResourceStats(unittest.TestCase):
             "mem_total_kb", "mem_used_kb", "mem_available_kb", "mem_percent",
             "swap_total_kb", "swap_used_kb", "swap_percent",
             "disk_total_kb", "disk_used_kb", "disk_avail_kb", "disk_percent", "disk_mount",
+            "load1", "load5", "load15", "cpu_cores", "load_percent", "uptime_sec",
         ):
             self.assertIn(key, d)
         self.assertEqual(d["mem_percent"], 50.0)
+        self.assertEqual(d["cpu_cores"], 4)
+        self.assertEqual(d["load_percent"], 13.0)
+        self.assertEqual(d["uptime_sec"], 93784)
 
     def test_collect_resources_calls_readonly_script(self):
         ssh = FakeSSH(SAMPLE)
@@ -96,6 +126,9 @@ class TestResourceStats(unittest.TestCase):
         script, kw = ssh.calls[0]
         self.assertIn("/proc/meminfo", script)
         self.assertIn("df -Pk /", script)
+        self.assertIn("/proc/loadavg", script)
+        self.assertIn("/proc/cpuinfo", script)
+        self.assertIn("/proc/uptime", script)
         self.assertFalse(kw.get("sudo"))
         self.assertFalse(kw.get("check"))
         self.assertTrue(kw.get("quiet"))

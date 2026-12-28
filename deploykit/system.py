@@ -40,9 +40,24 @@ def _fmt_kb(kb: int) -> str:
     return f"{n} KB"
 
 
+def _fmt_uptime(sec: int) -> str:
+    """把秒数格式化为「x 天 y 小时 / x 小时 y 分 / x 分」。"""
+    n = max(int(sec or 0), 0)
+    if n <= 0:
+        return "未知"
+    days, rem = divmod(n, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    if days > 0:
+        return f"{days} 天 {hours} 小时"
+    if hours > 0:
+        return f"{hours} 小时 {mins} 分"
+    return f"{mins} 分"
+
+
 @dataclass
 class ResourceStats:
-    """远端资源占用快照（内存 / 磁盘，单位 KB）。"""
+    """远端资源占用快照（内存 / 磁盘，单位 KB；另含 CPU 负载与运行时长）。"""
 
     mem_total_kb: int = 0
     mem_available_kb: int = 0
@@ -52,6 +67,11 @@ class ResourceStats:
     disk_used_kb: int = 0
     disk_avail_kb: int = 0
     disk_mount: str = "/"
+    load1: float = 0.0
+    load5: float = 0.0
+    load15: float = 0.0
+    cpu_cores: int = 0
+    uptime_sec: int = 0
 
     @property
     def mem_used_kb(self) -> int:
@@ -83,6 +103,13 @@ class ResourceStats:
             return round(self.disk_used_kb * 100.0 / self.disk_total_kb, 1)
         return 0.0
 
+    @property
+    def load_percent(self) -> float:
+        """1 分钟平均负载占全部核心的百分比（每核满载 = 100%）。"""
+        if self.cpu_cores <= 0 or self.load1 <= 0:
+            return 0.0
+        return round(self.load1 * 100.0 / self.cpu_cores, 1)
+
     def as_dict(self) -> dict:
         return {
             "mem_total_kb": self.mem_total_kb,
@@ -98,6 +125,12 @@ class ResourceStats:
             "disk_avail_kb": self.disk_avail_kb,
             "disk_percent": self.disk_percent,
             "disk_mount": self.disk_mount,
+            "load1": self.load1,
+            "load5": self.load5,
+            "load15": self.load15,
+            "cpu_cores": self.cpu_cores,
+            "load_percent": self.load_percent,
+            "uptime_sec": self.uptime_sec,
         }
 
     def summary(self) -> str:
@@ -108,6 +141,12 @@ class ResourceStats:
             parts.append(
                 f"存储 {self.disk_mount} {_fmt_kb(self.disk_used_kb)} / {_fmt_kb(self.disk_total_kb)}（{self.disk_percent:.0f}%）"
             )
+        if self.cpu_cores > 0 or self.load1 or self.load5 or self.load15:
+            parts.append(
+                f"CPU 负载 {self.load1:.2f} / {self.load5:.2f} / {self.load15:.2f}（{self.cpu_cores} 核）"
+            )
+        if self.uptime_sec > 0:
+            parts.append(f"运行 {_fmt_uptime(self.uptime_sec)}")
         return " | ".join(parts) if parts else "资源占用未知"
 
 
@@ -125,6 +164,9 @@ END {
   printf "MEM_TOTAL=%d\nMEM_AVAIL=%d\nSWAP_TOTAL=%d\nSWAP_FREE=%d\n", t, a, st, sf
 }' /proc/meminfo 2>/dev/null
 df -Pk / 2>/dev/null | awk 'NR==2 {printf "DISK_TOTAL=%s\nDISK_USED=%s\nDISK_AVAIL=%s\nDISK_MOUNT=%s\n", $2, $3, $4, $6}'
+awk 'NR==1 {printf "LOAD1=%s\nLOAD5=%s\nLOAD15=%s\n", $1, $2, $3}' /proc/loadavg 2>/dev/null
+awk '/^processor/{n++} END {printf "CPU_CORES=%d\n", n}' /proc/cpuinfo 2>/dev/null
+awk 'NR==1 {printf "UPTIME=%.0f\n", $1}' /proc/uptime 2>/dev/null
 """
 
 
@@ -141,6 +183,12 @@ def parse_resource_stats(text: str) -> ResourceStats:
         except (TypeError, ValueError):
             return 0
 
+    def flt(key: str) -> float:
+        try:
+            return max(float(kv.get(key, "0") or 0), 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
     return ResourceStats(
         mem_total_kb=num("MEM_TOTAL"),
         mem_available_kb=num("MEM_AVAIL"),
@@ -150,6 +198,11 @@ def parse_resource_stats(text: str) -> ResourceStats:
         disk_used_kb=num("DISK_USED"),
         disk_avail_kb=num("DISK_AVAIL"),
         disk_mount=kv.get("DISK_MOUNT") or "/",
+        load1=flt("LOAD1"),
+        load5=flt("LOAD5"),
+        load15=flt("LOAD15"),
+        cpu_cores=num("CPU_CORES"),
+        uptime_sec=num("UPTIME"),
     )
 
 

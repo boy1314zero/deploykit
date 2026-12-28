@@ -202,6 +202,37 @@ function resCell(label, usedKb, totalKb, pct, extra) {
     '</div>';
 }
 
+function fmtUptime(sec) {
+  const n = Math.floor(Number(sec) || 0);
+  if (n <= 0) return "—";
+  const d = Math.floor(n / 86400);
+  const h = Math.floor((n % 86400) / 3600);
+  const m = Math.floor((n % 3600) / 60);
+  if (d > 0) return d + " 天 " + h + " 小时";
+  if (h > 0) return h + " 小时 " + m + " 分";
+  return m + " 分";
+}
+
+function cpuCell(rs) {
+  if (rs.load1 === undefined && rs.cpu_cores === undefined) {
+    return '<div class="res"><span>CPU 负载</span><div class="res-line"><b>—</b><i>暂无数据</i></div></div>';
+  }
+  const cores = Number(rs.cpu_cores) || 0;
+  const l1 = Number(rs.load1) || 0;
+  const l5 = Number(rs.load5) || 0;
+  const l15 = Number(rs.load15) || 0;
+  const per = cores > 0 ? l1 * 100 / cores : 0;
+  const p = Math.max(0, Math.min(100, per));
+  const cls = p >= 90 ? "danger" : (p >= 75 ? "warn" : "");
+  const right = cores > 0
+    ? cores + " 核 · " + (Math.round(per * 10) / 10) + "%"
+    : "核数未知";
+  return '<div class="res"><span>CPU 负载</span>' +
+    '<div class="res-line"><b>' + l1.toFixed(2) + ' / ' + l5.toFixed(2) + ' / ' + l15.toFixed(2) + '</b><i>' + right + '</i></div>' +
+    '<div class="res-bar ' + cls + '"><em style="width:' + p + '%"></em></div>' +
+    '<div class="res-sub">1 / 5 / 15 分钟平均负载</div></div>';
+}
+
 function renderSystem(st) {
   const card = $("sysCard");
   if (!st.connected || !st.system) {
@@ -220,14 +251,16 @@ function renderSystem(st) {
       : "";
     resHtml =
       resCell("运行内存", rs.mem_used_kb, rs.mem_total_kb, rs.mem_percent, swap) +
-      resCell("存储（" + esc(rs.disk_mount || "/") + " 分区）", rs.disk_used_kb, rs.disk_total_kb, rs.disk_percent, "");
+      resCell("存储（" + esc(rs.disk_mount || "/") + " 分区）", rs.disk_used_kb, rs.disk_total_kb, rs.disk_percent, "") +
+      cpuCell(rs);
   } else if (st.stats_error) {
-    resHtml = '<div class="res"><span>运行内存 / 存储</span><div class="res-line"><b>读取失败</b><i>' + esc(st.stats_error) + '</i></div></div>';
+    resHtml = '<div class="res"><span>运行内存 / 存储 / CPU</span><div class="res-line"><b>读取失败</b><i>' + esc(st.stats_error) + '</i></div></div>';
   } else if (st.stats === undefined) {
-    resHtml = '<div class="res"><span>运行内存 / 存储</span><div class="res-line"><b>—</b><i>服务端版本过旧，重启 GUI 后显示</i></div></div>';
+    resHtml = '<div class="res"><span>运行内存 / 存储 / CPU</span><div class="res-line"><b>—</b><i>服务端版本过旧，重启 GUI 后显示</i></div></div>';
   } else {
-    resHtml = '<div class="res"><span>运行内存 / 存储</span><div class="res-line"><b>读取中…</b></div></div>';
+    resHtml = '<div class="res"><span>运行内存 / 存储 / CPU</span><div class="res-line"><b>读取中…</b></div></div>';
   }
+  const upHtml = '<div><span>运行时长</span>' + (rs && rs.uptime_sec !== undefined ? fmtUptime(rs.uptime_sec) : "—") + '</div>';
   card.innerHTML =
     '<div class="sys-title"><span class="dot ok"></span>' + esc(st.target) + '</div>' +
     '<div class="sys-grid">' +
@@ -237,6 +270,7 @@ function renderSystem(st) {
       '<div><span>包管理器 / init</span>' + esc(s.pkg) + ' / ' + esc(s.init) + '</div>' +
       '<div><span>SSH 端口</span>' + (st.ssh_port ? esc(String(st.ssh_port)) : "复查后显示") + '</div>' +
       '<div><span>已安装环境</span>' + installed + ' / ' + total + (running ? '（' + running + ' 个服务运行中）' : '') + '</div>' +
+      upHtml +
       resHtml +
     '</div>';
 }
