@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -143,9 +144,10 @@ class TestGuiServer(unittest.TestCase):
         self.assertEqual(st["target"], f"root@127.0.0.1:{self.ssh.port}")
         self.assertTrue(st["system"]["hostname"])
         self.assertEqual(st["system"]["arch"], st["system"]["arch"])  # 字段存在
-        # 探测已安装环境（mock 环境里 Python / Node 来自本机 PATH）
+        # 探测已安装环境（mock 环境里 Python / Node 来自本机 PATH；无 Python 环境跳过该断言）
         vers = {d["id"]: d["version"] for d in st["deployers"]}
-        self.assertTrue(any(v for v in vers.values()), vers)
+        if shutil.which("python3") or shutil.which("node"):
+            self.assertTrue(any(v for v in vers.values()), vers)
         for d in st["deployers"]:
             self.assertIn("installed", d)
             self.assertIn("running", d)

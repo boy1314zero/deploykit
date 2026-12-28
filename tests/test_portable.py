@@ -111,5 +111,46 @@ class TestPortableConfig(unittest.TestCase):
                 self.assertIn(str(Path(tmp)), str(cm.exception))
 
 
+class TestLaunchers(unittest.TestCase):
+    """bat 启动器：必须能在无 Python、且路径含空格的机器上直接用便携 runtime。"""
+
+    def _bat(self, name: str) -> str:
+        raw = (config.PROJECT_ROOT / name).read_bytes()
+        self.assertTrue(all(b < 128 for b in raw), f"{name} 应保持纯 ASCII")
+        self.assertIn(b"\r\n", raw, f"{name} 应使用 CRLF 换行")
+        return raw.decode("ascii")
+
+    def test_cli_bat_quotes_python_path_and_checks_paramiko(self):
+        text = self._bat("deploy_cli.bat")
+        self.assertIn('if exist "%~dp0runtime\\python.exe" set "PY=%~dp0runtime\\python.exe"', text)
+        # 解释器路径必须带引号调用，否则路径含空格时（U 盘 / 目录改名）会找不到解释器
+        self.assertIn('"%PY%" %PYARGS% -c "import sys, paramiko"', text)
+        self.assertIn('"%PY%" %PYARGS% "%~dp0deploy.py" %*', text)
+        self.assertNotIn("\n%PY%", text)
+
+    def test_gui_bat_quotes_python_path_and_checks_paramiko(self):
+        text = self._bat("deploy_gui.bat")
+        self.assertIn('if exist "%~dp0runtime\\python.exe" set "PY=%~dp0runtime\\python.exe"', text)
+        self.assertIn('"%PY%" %PYARGS% -c "import sys, paramiko"', text)
+        self.assertIn('"%PY%" %PYARGS% "%~dp0deploy_gui.py" %*', text)
+        self.assertNotIn("\n%PY%", text)
+
+    def test_runtime_python_imports_paramiko(self):
+        exe = config.PROJECT_ROOT / "runtime" / "python.exe"
+        if not exe.exists():
+            self.skipTest("便携 runtime 未生成")
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME")}
+        env["PATH"] = r"C:\Windows\System32;C:\Windows"
+        out = subprocess.run(
+            [str(exe), "-c", "import sys, ssl, ctypes, paramiko, cryptography; print(sys.version.split()[0])"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertTrue(out.stdout.strip())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

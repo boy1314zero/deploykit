@@ -27,6 +27,8 @@ python tools/build_portable_runtime.py --force  # 重建
 
 生成的 `runtime\` 含 `python.exe` 与全部依赖，`deploy_cli.bat` / `deploy_gui.bat` 会优先使用它；没有 `runtime\` 时自动回退 `py -3` / `python`。目标机器是 Linux/macOS 时不用 bat，装好 `python3` + `paramiko` 后直接 `python3 deploy.py`。
 
+> **无环境运行前提**：目标机器需带上 `runtime\` 目录（约 42 MB，已 gitignore，从 GitHub 克隆的仓库不含它，需先在有 Python 的机器上跑一次 `build_portable_runtime.py` 或直接拷贝整个目录）。`runtime\` 是嵌入式 Python 3.12.10（64 位），已内置 `vcruntime140.dll`、`libssl`/`libcrypto` 以及 paramiko / cryptography / bcrypt / pynacl / cffi 的 Windows 二进制扩展，不依赖系统 Python、VC++ 运行库或 OpenSSL；GUI 用系统自带浏览器访问 `127.0.0.1`，不依赖 tkinter。bat 启动器已兼容**含空格或中文的路径**，并会用 `import sys, paramiko` 实测运行时是否完整，损坏或缺失时给出明确提示。仅支持 64 位 Windows 10 及以上；部署/容器功能仍需能 SSH 到目标 Linux 服务器（需网络）。
+
 **2. 数据跟着 U 盘走**
 
 | 内容 | 位置 | 说明 |
@@ -37,7 +39,7 @@ python tools/build_portable_runtime.py --force  # 重建
 
 **3. 注意点**
 
-- 盘符变化无影响：脚本用 `%~dp0` / `__file__` 定位，密钥相对路径按项目根解析
+- 盘符变化、目录改名、路径含空格/中文均无影响：脚本用 `%~dp0` / `__file__` 定位并给解释器路径加引号，密钥相对路径按项目根解析
 - 旧版配置兼容：`data\` 不存在时会只读回退 `~/.deploykit\profiles.json`（插件同理），写入始终落在 `data\`
 - U 盘写保护也能运行，只是不保存配置、不写 `__pycache__`；建议 exFAT / NTFS，FAT32 对单文件 4 GB 限制无影响
 - 保存过的登录密码只是 base64 混淆，U 盘丢失等于泄露，敏感环境请勿勾选「保存密码」，或改用 `keys\` 里的私钥
@@ -261,7 +263,7 @@ python -m unittest discover -s tests -v
 - `tests/test_parsers.py`：ss/netstat、sshd、ufw/firewalld/iptables 解析与复查结论
 - `tests/test_mock_ssh.py`：本地起 mock SSH 服务端，验证密码/密钥认证、命令执行、多行脚本、流式输出、超时、系统探测
 - `tests/test_gui_server.py`：mock SSH + 真实 HTTP 请求，验证 GUI 页面下发、令牌校验、连接、增量日志、复查任务、断开等接口
-- `tests/test_portable.py`：数据目录跟随项目、`DEPLOYKIT_HOME` 覆盖、旧配置回退、密钥相对路径解析与保存、`keys\` 默认密钥优先
+- `tests/test_portable.py`：数据目录跟随项目、`DEPLOYKIT_HOME` 覆盖、旧配置回退、密钥相对路径解析与保存、`keys\` 默认密钥优先；bat 启动器引号/CRLF/`paramiko` 校验断言、剥离 PATH 后 `runtime\python.exe` 导入依赖
 - `tests/test_inventory.py`：环境盘点（已安装/运行中/未启动/无常驻服务、非 systemd、detect 异常）、`probe_service`、已安装时跳过重复安装（nginx / docker）
 - `tests/test_versions.py`：版本选项声明与校验、Docker/Node/Nginx/MySQL/Python 指定版本安装脚本与失败回退、CLI `--versions` 解析与交互选择、GUI 版本快照与参数透传
 - `tests/test_containers.py`：容器参数校验、inspect 配置还原、部署/升级（含无变化跳过与失败回滚）/替换/启停删除/日志、CLI 子命令解析、GUI 容器接口与日志获取
