@@ -69,7 +69,7 @@ python deploy_gui.py --port 9000 --no-browser
 - 服务只监听 `127.0.0.1`，所有 POST 接口校验页面内嵌的随机 `X-Token` 请求头，避免被其他网页跨站调用
 - 部署 / 复查 / 加固 / 批量 / 容器操作在后台线程执行，同一时间只允许一个任务；任务进行中按钮自动禁用，状态显示在顶栏
 - 页面每 450ms 轮询增量状态（日志按序号增量拉取），连接断开或服务退出不影响已保存配置
-- 更新代码后必须**重启 GUI 进程**（关闭启动窗口后重新运行 `deploy_gui.bat` / `deploy_gui.py`）；页面会从磁盘读取最新 `index.html`，若检测到服务端仍是旧代码会在顶部显示提示条，接口不存在时也会提示「服务端版本过旧，请关闭并重新启动 DeployKit GUI」
+- 更新代码后必须**重启 GUI 进程**（关闭启动窗口后重新运行 `deploy_gui.bat` / `deploy_gui.py`）；页面由 `gui_static/index.html` + `style.css` + `js/*.js` 拼装下发，服务端构建号取 `gui_server.py` 与 `gui/*.py` 的最新修改时间，若检测到服务端仍是旧代码会在顶部显示提示条，接口不存在时也会提示「服务端版本过旧，请关闭并重新启动 DeployKit GUI」
 
 ## 快速开始
 
@@ -274,13 +274,33 @@ runtime\                     便携运行时（构建产物，已 gitignore）
 data\                        运行时数据：profiles.json、plugins\（已 gitignore）
 keys\                        可选：放 SSH 私钥，自动识别为默认密钥
 deploykit/
-  cli.py                     参数解析 + 交互向导 + 非交互执行
-  gui_server.py              GUI 服务端（标准库 HTTP + 后台任务 + 状态快照）
-  gui_static/index.html      GUI 前端页面（单文件 HTML/CSS/JS）
+  cli.py                     CLI 兼容门面（保留全部导出，测试 patch 目标不变）
+  cli_common.py              CLI 通用工具、连接配置向导与交互模式
+  cli_run.py                 CLI 参数解析、run / audit / synctime 与子命令分发
+  cli_containers.py          CLI Docker 容器管理子命令
+  gui_server.py              GUI 服务端兼容门面（保留全部导出，测试 patch 目标不变）
+  gui/                       GUI 服务端实现子包：
+    constants.py             采样间隔、批量动作名、旧版提示
+    assets.py                页面拼装（内联 CSS/JS）与服务端构建号
+    streams.py               远端输出流适配（单机 / 批量带前缀）
+    state.py                 AppState 基础：连接、日志、状态快照、后台任务调度
+    tasks.py                 AppState 任务混入：容器管理、部署、批量主机、复查、加固、时间同步
+    routes.py                HTTP 路由 Handler（页面 / 状态轮询 / 全部 POST 接口）
+    server.py                GUIServer 与 main 启动入口
+  gui_static/index.html      GUI 前端骨架（服务端下发时内联 style.css 与 js/*.js）
+  gui_static/style.css       GUI 前端样式
+  gui_static/js/core.js      前端核心：令牌/构建号、全局状态、接口请求、提示、轮询
+  gui_static/js/render.js    前端渲染：日志、配置、部署项、容器、系统状态、复查/批量结果
+  gui_static/js/actions.js   前端交互：表单、连接、部署、容器、批量、加固与事件绑定
+  gui_static/js/app.js       前端启动入口
   core.py                    部署/复查编排与报告输出（含失败/取消时自动回滚）
   rollback.py                部署前快照与失败回滚（软件包 / 受管文件 / 服务状态）
   batch.py                   批量主机目标解析（host / host:port / user@host:port，去重与校验）
-  containers.py              Docker 容器管理：列表/部署/升级/替换/日志/启停删除（安全重建+回滚；多容器批量操作）
+  containers.py              Docker 容器管理兼容门面（保留全部导出）
+  container_spec.py          容器参数校验与解析（名称/镜像/端口/卷/环境变量/批量 spec）
+  container_config.py        容器 inspect 配置还原与 docker run 参数拼装
+  container_ops.py           单容器操作：列表/部署/升级/替换/日志/启停删除
+  container_batch.py         多容器批量操作（顺序执行，单项失败不影响其余项）
   picker.py                  本机文件选择对话框（GUI 选择私钥路径；Windows 原生 API / macOS / Linux）
   ssh.py                     SSHSession：密钥/密码认证、sudo 提权、流式输出、文件读写、任务取消
   system.py                  远端系统探测与主机资源（内存/磁盘）采集
