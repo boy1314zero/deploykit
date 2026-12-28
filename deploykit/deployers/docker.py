@@ -56,9 +56,10 @@ if ! command -v curl >/dev/null 2>&1; then
     command -v apt-get >/dev/null 2>&1 && (apt-get update -qq && apt-get install -y -qq curl ca-certificates)
   }} || true
 fi
-curl -fsSL https://get.docker.com -o /tmp/get-docker.sh
-sh /tmp/get-docker.sh {ver_arg}{mirror_arg}
-rm -f /tmp/get-docker.sh
+tmp="$(mktemp /tmp/deploykit-docker.XXXXXX)"
+trap 'rm -f "$tmp"' EXIT
+curl -fsSL https://get.docker.com -o "$tmp"
+sh "$tmp" {ver_arg}{mirror_arg}
 """
 
     def deploy(self, ctx: DeployContext) -> None:

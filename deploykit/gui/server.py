@@ -15,6 +15,7 @@ from .state import AppState
 class GUIServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    bind_host: str = ""  # 启动时记录的 --host（未设置时路由层回退到 server_address[0]）
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -33,6 +34,7 @@ def main(argv: list[str] | None = None) -> int:
         httpd = GUIServer((args.host, 0), Handler)
     httpd.state = state  # type: ignore[attr-defined]
     httpd.token = secrets.token_hex(16)  # type: ignore[attr-defined]
+    httpd.bind_host = args.host  # type: ignore[attr-defined]
     port = httpd.server_address[1]
     url = f"http://{args.host}:{port}/"
     print(f"DeployKit GUI 已启动: {url}", flush=True)

@@ -320,7 +320,7 @@ class SSHSession:
         if need_sudo:
             self.ensure_sudo()
             tmp = f"/tmp/deploykit_{uuid.uuid4().hex[:10]}.sh"
-            self._put_raw(tmp, script)
+            self._put_raw(tmp, script, mode=0o600)
             try:
                 return self.run(f"bash {shlex.quote(tmp)}", sudo=True, check=check, quiet=quiet, timeout=timeout)
             finally:
@@ -328,10 +328,15 @@ class SSHSession:
         b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
         return self.run(f"echo {b64} | base64 -d | bash -s", sudo=False, check=check, quiet=quiet, timeout=timeout)
 
-    def _put_raw(self, remote_path: str, content: str) -> None:
+    def _put_raw(self, remote_path: str, content: str, mode: int = 0o600) -> None:
+        """通过 SFTP 写远端临时文件：创建后先 chmod 为私有权限（默认 0600），再写入内容。"""
         sftp = self._client.open_sftp()
         try:
             with sftp.open(remote_path, "w") as f:
+                try:
+                    sftp.chmod(remote_path, mode)
+                except OSError:
+                    pass
                 f.write(content)
         finally:
             sftp.close()
@@ -342,7 +347,7 @@ class SSHSession:
 
     def write_file(self, path: str, content: str, mode: str = "0644", sudo: bool = False) -> None:
         tmp = f"/tmp/deploykit_{uuid.uuid4().hex[:10]}"
-        self._put_raw(tmp, content)
+        self._put_raw(tmp, content, mode=0o600)
         try:
             if sudo and not self.is_root:
                 self.run(

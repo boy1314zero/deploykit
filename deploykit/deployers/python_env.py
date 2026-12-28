@@ -60,9 +60,10 @@ apt-get update -qq
 apt-get install -y -qq python{want} python{want}-venv python{want}-dev
 if ! {binary} -m pip --version >/dev/null 2>&1; then
   if ! {binary} -m ensurepip --upgrade >/dev/null 2>&1; then
-    curl -fsSL https://bootstrap.pypa.io/get-pip.py -o /tmp/get-pip.py
-    {binary} /tmp/get-pip.py
-    rm -f /tmp/get-pip.py
+    tmp="$(mktemp /tmp/deploykit-get-pip.XXXXXX)"
+    trap 'rm -f "$tmp"' EXIT
+    curl -fsSL https://bootstrap.pypa.io/get-pip.py -o "$tmp"
+    {binary} "$tmp"
   fi
 fi
 """

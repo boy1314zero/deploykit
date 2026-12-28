@@ -29,6 +29,7 @@ from ..containers import (
 from ..deployers import get_deployer, get_deployers
 from .assets import SERVER_BUILD, _source_build, render_page
 from .constants import BATCH_ACTIONS, STALE_HINT
+from .security import host_allowed
 from .state import AppState
 
 
@@ -66,6 +67,22 @@ class Handler(BaseHTTPRequestHandler):
     def state(self) -> AppState:
         return self.server.state  # type: ignore[attr-defined]
 
+    # ------------------------------------------------------------------ Host 校验
+    def _host_ok(self) -> bool:
+        """只接受指向本机 / 绑定地址的 Host 头，拒绝重复 Host 头与外部域名（防 DNS rebinding）。"""
+        values = self.headers.get_all("Host") or []
+        if len(values) != 1:
+            return False
+        bind_host = str(getattr(self.server, "bind_host", "") or "")
+        if not bind_host:
+            addr = getattr(self.server, "server_address", ("", 0))
+            if isinstance(addr, (tuple, list)) and addr:
+                bind_host = str(addr[0])
+        return host_allowed(values[0], bind_host)
+
+    def _reject_host(self) -> None:
+        self._json({"ok": False, "error": "无效的 Host 请求头：仅允许通过本机或绑定地址访问"}, 403)
+
     # ------------------------------------------------------------------ 输出
     def _send(self, code: int, body: bytes, ctype: str) -> None:
         self.send_response(code)
@@ -84,6 +101,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------------ GET
     def do_GET(self) -> None:
+        if not self._host_ok():
+            self._reject_host()
+            return
         parsed = urlparse(self.path)
         if parsed.path in ("/", "/index.html"):
             try:
@@ -110,6 +130,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------------ POST
     def do_POST(self) -> None:
+        if not self._host_ok():
+            self._reject_host()
+            return
         token = self.headers.get("X-Token", "")
         expected = self.server.token  # type: ignore[attr-defined]
         if not token or not secrets.compare_digest(token, expected):
