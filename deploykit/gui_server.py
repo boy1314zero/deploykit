@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__
+from .batch import parse_targets
 from .checks import FAIL, INFO, PASS, WARN, get_auditors
 from .cli import _default_key_path, _parse_ports
 from .config import (
@@ -36,20 +37,26 @@ from .picker import pick_file
 from .containers import (
     ACTIONS as CONTAINER_ACTIONS,
     container_action,
+    container_actions,
     container_logs,
     deploy_container,
+    deploy_containers,
     list_containers,
+    parse_bulk_specs,
     replace_container,
     upgrade_container,
+    upgrade_containers,
     validate_deploy_spec,
     validate_image,
     validate_name,
+    validate_names,
+    validate_spec_list,
     validate_tag,
 )
 from .core import run_auditors, run_deployers, summarize
 from .deployers import DeployContext, get_deployer, get_deployers, inspect_all
 from .hardening import apply_firewall_baseline, apply_ssh_hardening
-from .ssh import SSHError, SSHSession
+from .ssh import SSHCancelled, SSHError, SSHSession
 from .system import collect_resources, detect_system
 from .timesync import sync_server_time
 
@@ -59,6 +66,7 @@ _SERVER_FILE = Path(__file__).resolve()
 # 本进程启动时加载的代码版本（服务端文件修改时间）；页面据此判断磁盘上的代码是否已更新但进程未重启
 SERVER_BUILD = int(_SERVER_FILE.stat().st_mtime)
 STALE_HINT = "接口不存在：服务端可能仍在运行旧代码，请关闭并重新启动 DeployKit GUI"
+BATCH_ACTIONS = {"detect": "批量检测", "audit": "批量复查", "deploy": "批量部署", "synctime": "批量同步时间"}
 
 
 def _source_build() -> int:
@@ -89,6 +97,28 @@ class _LogStream:
         self.buf = ""
 
 
+class _PrefixedStream:
+    """批量模式下把远端流式输出按行写入日志，并带上主机前缀。"""
+
+    def __init__(self, state: "AppState", prefix: str):
+        self.state = state
+        self.prefix = prefix
+        self.buf = ""
+
+    def __call__(self, text: str) -> None:
+        self.buf += text
+        while "\n" in self.buf:
+            line, self.buf = self.buf.split("\n", 1)
+            line = line.rstrip("\r")
+            if line.strip():
+                self.state.log("remote", f"[{self.prefix}] {line}")
+
+    def flush(self) -> None:
+        if self.buf.strip():
+            self.state.log("remote", f"[{self.prefix}] {self.buf.strip()}")
+        self.buf = ""
+
+
 class AppState:
     def __init__(self):
         self.lock = threading.RLock()
@@ -102,6 +132,9 @@ class AppState:
         self.containers: list[dict] = []
         self.containers_error: str | None = None
         self.container_logs: dict | None = None
+        # 批量主机：最近一次批量执行的结果 {action, title, at, running, items: [...]}
+        self.batch: dict | None = None
+        self._batch_session: SSHSession | None = None
         # 资源占用（内存 / 磁盘）由后台线程定期采样，避免阻塞状态快照
         self.stats: dict | None = None
         self.stats_error: str | None = None
@@ -130,6 +163,11 @@ class AppState:
         with self.lock:
             logs, seq = self._logs_since(since)
             profiles = load_profiles()
+            # 快照里复制可变对象（job / batch），避免返回后在锁外序列化时被后台线程改写导致状态不一致
+            job_snap = dict(self.job) if self.job is not None else None
+            batch_snap = None
+            if self.batch is not None:
+                batch_snap = {**self.batch, "items": [dict(x) for x in self.batch.get("items", [])]}
             connected = self.session is not None and self.ctx is not None
             system = None
             target = None
@@ -187,12 +225,13 @@ class AppState:
                 ],
                 "logs": logs,
                 "log_seq": seq,
-                "job": self.job,
+                "job": job_snap,
                 "audit": self.audit,
                 "containers": self.containers,
                 "containers_error": self.containers_error,
                 "container_logs": self.container_logs,
                 "docker_installed": bool(self.detect.get("docker", {}).get("installed")),
+                "batch": batch_snap,
                 "default_key": _default_key_path(),
                 "plugin_dir": str(PLUGIN_DIR),
             }
@@ -279,10 +318,7 @@ class AppState:
 
         # 密码留空时尝试使用已保存配置里的密码
         if auth == "password" and password is None:
-            for p in load_profiles().values():
-                if p.host == host and p.port == port and p.user == user and p.auth == "password" and p.password():
-                    password = p.password()
-                    break
+            password = self._saved_password(host, port, user)
             if password is None:
                 return {"ok": False, "error": "请输入登录密码"}
         if auth == "key" and not key_path:
@@ -358,15 +394,51 @@ class AppState:
         return {"ok": True}
 
     # ------------------------------------------------------------------ 后台任务
-    def _start_job(self, kind: str, title: str, fn):
+    @staticmethod
+    def _saved_password(host: str, port: int, user: str) -> str | None:
+        for p in load_profiles().values():
+            if p.host == host and p.port == port and p.user == user and p.auth == "password" and p.password():
+                return p.password()
+        return None
+
+    def _start_job(self, kind: str, title: str, fn, require_conn: bool = True):
         with self.lock:
             if self._job_running():
                 return False, "已有任务正在执行，请稍候"
-            if self.session is None or self.ctx is None:
+            if require_conn and (self.session is None or self.ctx is None):
                 return False, "尚未连接服务器"
-            job = {"id": uuid.uuid4().hex[:8], "kind": kind, "title": title, "running": True, "error": None, "result": None}
+            job = {
+                "id": uuid.uuid4().hex[:8],
+                "kind": kind,
+                "title": title,
+                "running": True,
+                "error": None,
+                "result": None,
+                "cancelled": False,
+                "cancel_requested": False,
+            }
             self.job = job
+            s = self.session
+        if s is not None and hasattr(s, "clear_cancel"):
+            s.clear_cancel()
         threading.Thread(target=self._run_job, args=(job, fn), daemon=True).start()
+        return True, job["id"]
+
+    def cancel_job(self):
+        """请求取消正在执行的任务：关闭当前活动 SSH 通道，任务线程会收到 SSHCancelled。"""
+        with self.lock:
+            job = self.job
+            if not job or not job.get("running"):
+                return False, "当前没有正在执行的任务"
+            job["cancel_requested"] = True
+            sessions = [self.session, self._batch_session]
+        for s in sessions:
+            if s is not None and hasattr(s, "cancel"):
+                try:
+                    s.cancel()
+                except Exception:
+                    pass
+        self.log("warn", f"正在取消任务: {job['title']}（等待当前命令中断）...")
         return True, job["id"]
 
     def _run_job(self, job: dict, fn) -> None:
@@ -374,12 +446,19 @@ class AppState:
             result = fn()
             with self.lock:
                 job["result"] = result
+        except SSHCancelled:
+            self.log("warn", f"{job['title']}已取消")
+            with self.lock:
+                job["cancelled"] = True
         except Exception as e:
             self.log("err", f"{job['title']}失败: {e}")
             with self.lock:
                 job["error"] = str(e)
         finally:
             self.stream.flush()
+            s = self.session
+            if s is not None and hasattr(s, "clear_cancel"):
+                s.clear_cancel()
             with self.lock:
                 job["running"] = False
 
@@ -485,6 +564,27 @@ class AppState:
 
         return self._start_container_job(f"容器{label}", fn)
 
+    def start_container_deploy_many(self, specs: list[dict]):
+        def fn(ctx):
+            return deploy_containers(ctx, specs)
+
+        return self._start_container_job(f"批量部署容器（{len(specs)} 个）", fn)
+
+    def start_container_upgrade_many(self, names: list[str], image: str = "", tag: str = "", force: bool = False):
+        def fn(ctx):
+            return upgrade_containers(ctx, names, image=image or None, tag=tag or None, force=force)
+
+        return self._start_container_job(f"批量升级容器（{len(names)} 个）", fn)
+
+    def start_container_action_many(self, names: list[str], action: str):
+        labels = {"start": "启动", "stop": "停止", "restart": "重启", "rm": "删除"}
+        label = labels.get(action, action)
+
+        def fn(ctx):
+            return container_actions(ctx, names, action)
+
+        return self._start_container_job(f"批量{label}容器（{len(names)} 个）", fn)
+
     def fetch_container_logs(self, name: str, tail: int = 200) -> dict:
         ctx = self.ctx
         if ctx is None:
@@ -532,13 +632,182 @@ class AppState:
             self._refresh_detect()
             if self.detect.get("docker", {}).get("installed"):
                 self.refresh_containers()
-            return {
-                "outcomes": [
-                    {"id": o.deployer_id, "name": o.name, "ok": o.ok, "message": o.message} for o in outcomes
-                ]
-            }
+            return {"outcomes": [o.as_dict() for o in outcomes]}
 
         return self._start_job("deploy", "部署环境", fn)
+
+    # ------------------------------------------------------------------ 批量主机
+    def _batch_options(self, params: dict) -> dict:
+        opts = {
+            "mirror": "cn" if params.get("mirror") == "cn" else "none",
+            "node_major": str(params.get("node_major") or "24"),
+        }
+        versions = params.get("versions") if isinstance(params.get("versions"), dict) else {}
+        for did, raw in versions.items():
+            d = get_deployer(did)
+            if d is None or not d.version_options:
+                continue
+            val = str(raw or "").strip()
+            if not d.is_valid_version(val):
+                continue
+            opts[d.version_key] = val
+        if "nodejs" in versions:
+            opts["nodejs_version"] = str(versions.get("nodejs") or "").strip()
+        return opts
+
+    def start_batch(self, action: str, targets_text: str, params: dict | None = None):
+        """批量执行：依次连接每台主机并执行同一动作，逐台记录结果（单台失败不影响其余主机）。"""
+        action = str(action or "").strip().lower()
+        if action not in BATCH_ACTIONS:
+            return False, f"不支持的批量操作: {action}"
+        try:
+            targets = parse_targets(targets_text)
+        except ValueError as e:
+            return False, str(e)
+        params = params if isinstance(params, dict) else {}
+        auth = params.get("auth") if params.get("auth") in ("key", "password") else "key"
+        user_default = str(params.get("user") or "root").strip() or "root"
+        try:
+            port_default = int(params.get("port") or 22)
+        except (TypeError, ValueError):
+            port_default = 22
+        key_path = str(params.get("key_path") or "").strip()
+        if auth == "key" and not key_path:
+            key_path = _default_key_path()
+            if not key_path:
+                return False, "请填写私钥路径"
+        password = params.get("password") or None
+        sudo_password = params.get("sudo_password") or None
+        ids = params.get("ids") if isinstance(params.get("ids"), list) else []
+        hwclock = bool(params.get("hwclock", True))
+        title = BATCH_ACTIONS[action]
+
+        def fn():
+            results: list[dict] = []
+            batch = {
+                "action": action,
+                "title": title,
+                "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "running": True,
+                "cancelled": False,
+                "items": results,
+            }
+            with self.lock:
+                self.batch = batch
+            cancelled = False
+            try:
+                for t in targets:
+                    label = t.label(default_user=user_default, default_port=port_default)
+                    with self.lock:
+                        if self.job and self.job.get("cancel_requested"):
+                            cancelled = True
+                    if cancelled:
+                        break
+                    host, port, user = t.host, t.port or port_default, t.user or user_default
+                    item = {"target": label, "host": host, "ok": False, "error": None, "detail": ""}
+                    with self.lock:
+                        results.append(item)
+                    self.log("step", f"[{label}] 开始{title} ...")
+                    session = None
+                    stream = _PrefixedStream(self, label)
+                    try:
+                        pw = password
+                        if auth == "password" and not pw:
+                            pw = self._saved_password(host, port, user)
+                        if auth == "password" and not pw:
+                            raise SSHError("未提供登录密码（且没有已保存的密码）")
+                        session = SSHSession(
+                            host=host,
+                            port=port,
+                            user=user,
+                            auth=auth,
+                            key_path=key_path,
+                            password=pw,
+                            sudo_password=sudo_password,
+                            on_output=stream,
+                            timeout=15,
+                        )
+                        with self.lock:
+                            self._batch_session = session
+                        session.connect()
+                        self.log("ok", f"[{label}] SSH 连接成功")
+                        system = detect_system(session)
+                        ctx = DeployContext(
+                            ssh=session,
+                            system=system,
+                            options=self._batch_options(params),
+                            log=lambda m, lab=label: self.log("info", f"[{lab}] {m}"),
+                        )
+                        if action == "detect":
+                            probes = inspect_all(ctx)
+                            installed = [p["id"] for p in probes if p.get("installed")]
+                            item["detail"] = f"{system.os_name} | 已安装 {len(installed)}/{len(probes)}" + (
+                                "（" + "、".join(installed) + "）" if installed else ""
+                            )
+                            item["system"] = {"os_name": system.os_name, "hostname": system.hostname, "kernel": system.kernel}
+                            item["ok"] = True
+                        elif action == "audit":
+                            findings = run_auditors(ctx)
+                            counts = summarize(findings)
+                            item["counts"] = counts
+                            item["findings"] = [f.__dict__ for f in findings]
+                            item["detail"] = (
+                                f"通过 {counts[PASS]} / 警告 {counts[WARN]} / 失败 {counts[FAIL]} / 信息 {counts[INFO]}"
+                            )
+                            item["ok"] = counts[FAIL] == 0
+                            if not item["ok"]:
+                                item["error"] = f"{counts[FAIL]} 项复查未通过"
+                        elif action == "deploy":
+                            outcomes = run_deployers(
+                                ctx, ids, notify=lambda lvl, txt, lab=label: self.log(lvl, f"[{lab}] {txt}")
+                            )
+                            ok_n = sum(1 for o in outcomes if o.ok)
+                            rb_n = sum(1 for o in outcomes if o.rolled_back)
+                            item["outcomes"] = [o.as_dict() for o in outcomes]
+                            item["detail"] = f"部署成功 {ok_n}/{len(outcomes)}" + (
+                                f"，{rb_n} 项已自动回滚" if rb_n else ""
+                            )
+                            failed = [o for o in outcomes if not o.ok]
+                            item["ok"] = not failed
+                            if failed:
+                                item["error"] = "；".join(f"{o.name}: {o.message}" for o in failed)[:300]
+                        elif action == "synctime":
+                            res = sync_server_time(ctx, write_hwclock=hwclock)
+                            item["result"] = res.as_dict()
+                            item["detail"] = res.summary()
+                            item["ok"] = True
+                        stream.flush()
+                    except SSHCancelled:
+                        item["error"] = "已取消"
+                        cancelled = True
+                        self.log("warn", f"[{label}] 已取消")
+                    except Exception as e:
+                        item["error"] = str(e)
+                        self.log("err", f"[{label}] 失败: {e}")
+                    finally:
+                        stream.flush()
+                        if session is not None:
+                            try:
+                                session.close()
+                            except Exception:
+                                pass
+                        with self.lock:
+                            if self._batch_session is session:
+                                self._batch_session = None
+                    if cancelled:
+                        break
+            finally:
+                with self.lock:
+                    batch["running"] = False
+                    batch["cancelled"] = cancelled
+                ok_n = sum(1 for x in results if x["ok"])
+                self.log(
+                    "ok" if ok_n == len(results) and not cancelled else "warn",
+                    f"{title}结束: 成功 {ok_n} / 共 {len(results)} 台" + ("（已取消）" if cancelled else ""),
+                )
+            return {"items": results, "ok_count": ok_n, "total": len(results), "cancelled": cancelled}
+
+        return self._start_job("batch", title, fn, require_conn=False)
 
     def start_audit(self):
         ctx = self.ctx
@@ -585,6 +854,23 @@ class AppState:
             return res.as_dict()
 
         return self._start_job("timesync", "同步服务器时间", fn)
+
+
+def _check_versions(versions: dict) -> str | None:
+    """校验版本选择（与 CLI 同规则），返回错误信息或 None。"""
+    for did, raw in versions.items():
+        d = get_deployer(did)
+        if d is None:
+            return f"未知部署项: {did}"
+        val = str(raw or "").strip()
+        if not val:
+            continue
+        if not d.version_options:
+            return f"{d.name}（{d.id}）不支持指定版本"
+        if not d.is_valid_version(val):
+            allowed = " / ".join(v for v, _ in d.version_options)
+            return f"{d.id} 不支持的版本 {val}，可选: {allowed}"
+    return None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -685,21 +971,10 @@ class Handler(BaseHTTPRequestHandler):
             versions = data.get("versions") or {}
             if not isinstance(versions, dict):
                 versions = {}
-            for did, raw in versions.items():
-                d = get_deployer(did)
-                if d is None:
-                    self._json({"ok": False, "error": f"未知部署项: {did}"})
-                    return
-                val = str(raw or "").strip()
-                if not val:
-                    continue
-                if not d.version_options:
-                    self._json({"ok": False, "error": f"{d.name}（{d.id}）不支持指定版本"})
-                    return
-                if not d.is_valid_version(val):
-                    allowed = " / ".join(v for v, _ in d.version_options)
-                    self._json({"ok": False, "error": f"{d.id} 不支持的版本 {val}，可选: {allowed}"})
-                    return
+            err = _check_versions(versions)
+            if err:
+                self._json({"ok": False, "error": err})
+                return
             ok, info = self.state.start_deploy(
                 ids, str(data.get("mirror") or "none"), str(data.get("node_major") or "24"), versions
             )
@@ -707,6 +982,38 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/audit":
             ok, info = self.state.start_audit()
+            self._json({"ok": ok, "job": info} if ok else {"ok": False, "error": info})
+            return
+        if path == "/api/cancel":
+            ok, info = self.state.cancel_job()
+            self._json({"ok": ok, "job": info} if ok else {"ok": False, "error": info})
+            return
+        if path == "/api/batch":
+            action = str(data.get("action") or "").strip().lower()
+            if action not in BATCH_ACTIONS:
+                self._json({"ok": False, "error": f"不支持的批量操作: {action}"})
+                return
+            params = {k: data.get(k) for k in ("auth", "user", "port", "key_path", "password", "sudo_password", "mirror", "node_major", "versions", "hwclock")}
+            if action == "deploy":
+                ids = data.get("ids") or []
+                if not isinstance(ids, list) or not ids:
+                    self._json({"ok": False, "error": "请先勾选要部署的环境"})
+                    return
+                known = {d.id for d in get_deployers()}
+                bad = [i for i in ids if i not in known]
+                if bad:
+                    self._json({"ok": False, "error": f"未知部署项: {', '.join(map(str, bad))}"})
+                    return
+                versions = data.get("versions") or {}
+                if not isinstance(versions, dict):
+                    versions = {}
+                err = _check_versions(versions)
+                if err:
+                    self._json({"ok": False, "error": err})
+                    return
+                params["ids"] = ids
+                params["versions"] = versions
+            ok, info = self.state.start_batch(action, str(data.get("targets") or ""), params)
             self._json({"ok": ok, "job": info} if ok else {"ok": False, "error": info})
             return
         if path == "/api/harden":
@@ -736,9 +1043,26 @@ class Handler(BaseHTTPRequestHandler):
             ok, info = self.state.start_container_deploy(spec)
             self._json({"ok": ok, "job": info} if ok else {"ok": False, "error": info})
             return
-        if path == "/api/containers/upgrade":
+        if path == "/api/containers/deploy-bulk":
             try:
-                name = validate_name(data.get("name"))
+                if isinstance(data.get("specs"), list):
+                    specs = validate_spec_list(data.get("specs"))
+                else:
+                    specs = parse_bulk_specs(str(data.get("text") or ""))
+            except ValueError as e:
+                self._json({"ok": False, "error": str(e)})
+                return
+            ok, info = self.state.start_container_deploy_many(specs)
+            self._json({"ok": ok, "job": info} if ok else {"ok": False, "error": info})
+            return
+        if path == "/api/containers/upgrade":
+            raw_names = data.get("names")
+            is_batch = isinstance(raw_names, list) and len(raw_names) > 0
+            try:
+                if is_batch:
+                    names = validate_names(raw_names)
+                else:
+                    names = [validate_name(data.get("name"))]
                 image = str(data.get("image") or "").strip()
                 tag = str(data.get("tag") or "").strip()
                 if image:
@@ -748,7 +1072,10 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as e:
                 self._json({"ok": False, "error": str(e)})
                 return
-            ok, info = self.state.start_container_upgrade(name, image, tag, bool(data.get("force")))
+            if is_batch:
+                ok, info = self.state.start_container_upgrade_many(names, image, tag, bool(data.get("force")))
+            else:
+                ok, info = self.state.start_container_upgrade(names[0], image, tag, bool(data.get("force")))
             self._json({"ok": ok, "job": info} if ok else {"ok": False, "error": info})
             return
         if path == "/api/containers/replace":
@@ -780,12 +1107,20 @@ class Handler(BaseHTTPRequestHandler):
             if action not in CONTAINER_ACTIONS:
                 self._json({"ok": False, "error": f"不支持的容器操作: {action}"})
                 return
+            raw_names = data.get("names")
+            is_batch = isinstance(raw_names, list) and len(raw_names) > 0
             try:
-                name = validate_name(data.get("name"))
+                if is_batch:
+                    names = validate_names(raw_names)
+                else:
+                    names = [validate_name(data.get("name"))]
             except ValueError as e:
                 self._json({"ok": False, "error": str(e)})
                 return
-            ok, info = self.state.start_container_action(name, action)
+            if is_batch:
+                ok, info = self.state.start_container_action_many(names, action)
+            else:
+                ok, info = self.state.start_container_action(names[0], action)
             self._json({"ok": ok, "job": info} if ok else {"ok": False, "error": info})
             return
         if path == "/api/containers/logs":

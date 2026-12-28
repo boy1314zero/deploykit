@@ -46,6 +46,8 @@ class Deployer(ABC):
     default_version: str = ""
     # 默认值为空时，“默认”选项的显示文字
     default_label: str = "默认（最新）"
+    # 部署过程中可能创建/修改的系统文件；部署失败回滚时据此删除新建文件或恢复原内容
+    managed_files: tuple[str, ...] = ()
 
     @property
     def version_key(self) -> str:

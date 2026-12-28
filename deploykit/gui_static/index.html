@@ -179,6 +179,21 @@
   .ctr-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 7px; }
   .ctr-actions button { padding: 3px 9px; font-size: 12px; border-radius: 7px; }
   .ctr-logs { max-height: 260px; overflow: auto; background: #0e1628; color: #cbd5e1; border-radius: 10px; padding: 10px 12px; font-family: var(--mono); font-size: 12px; line-height: 1.6; margin: 0; white-space: pre-wrap; word-break: break-word; }
+  .ctr-bulk { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 10px; margin-bottom: 10px; background: #f8faff; border: 1px solid var(--border); border-radius: 10px; }
+  .ctr-bulk .ctr-sel-count { font-size: 12px; color: var(--muted); }
+  .ctr-bulk button { padding: 3px 10px; font-size: 12px; border-radius: 7px; }
+  .ctr-check { width: 15px; height: 15px; accent-color: var(--accent); flex: none; margin-right: 2px; }
+
+  /* ---------- 批量主机 ---------- */
+  .batch-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .batch-table th, .batch-table td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); vertical-align: top; word-break: break-word; }
+  .batch-table th { font-size: 12px; color: var(--muted); font-weight: 600; }
+  .batch-table tr:last-child td { border-bottom: 0; }
+  .b-ok { color: var(--ok); font-weight: 600; white-space: nowrap; }
+  .b-fail { color: var(--fail); font-weight: 600; white-space: nowrap; }
+  .b-run { color: var(--warn); font-weight: 600; white-space: nowrap; }
+  .batch-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .batch-sub .bad { color: var(--fail); }
 
   /* ---------- 复查结果 ---------- */
   .summary { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
@@ -303,6 +318,20 @@
     </section>
 
     <section class="card">
+      <h2><span class="step-no">1b</span>批量主机（可选）</h2>
+      <label class="field"><span>主机清单（每行一个：host / host:port / user@host:port，# 开头为注释）</span>
+        <textarea id="batchTargets" rows="3" placeholder="192.168.1.10&#10;root@192.168.1.11:2222" spellcheck="false"></textarea>
+      </label>
+      <p class="hint" style="margin-top: 0;">沿用上方连接的认证方式（密钥/密码）、用户名与端口；「批量部署所选」使用下面「2 选择部署环境」里勾选的环境与版本，「批量同步时间」沿用下方硬件时钟勾选。逐台顺序执行，单台失败不影响其余主机，结果见右侧「批量结果」卡片。</p>
+      <div class="actions" style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px;">
+        <button id="batchDetectBtn" title="逐台连接并检测系统与已安装环境">批量检测</button>
+        <button id="batchAuditBtn" title="逐台执行端口防护复查">批量复查</button>
+        <button id="batchDeployBtn" title="按左侧勾选的环境与版本逐台部署（失败自动回滚）">批量部署所选</button>
+        <button id="batchSyncBtn" title="逐台同步服务器时间">批量同步时间</button>
+      </div>
+    </section>
+
+    <section class="card">
       <h2><span class="step-no">2</span>选择部署环境</h2>
       <div class="row" style="align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 8px 14px;">
         <label class="check"><input type="checkbox" id="mirrorCn"> 使用国内镜像源</label>
@@ -321,6 +350,14 @@
       <div class="sys-empty">尚未连接服务器。填写左侧信息后点击「连接」。</div>
     </section>
 
+    <section class="card hidden" id="batchCard">
+      <div class="card-head">
+        <h2>批量结果 <span id="batchMeta" class="hint" style="margin: 0; font-weight: 400;"></span></h2>
+      </div>
+      <div class="summary" id="batchSummary"></div>
+      <table class="batch-table" id="batchTable"></table>
+    </section>
+
     <section class="card" id="ctrCard">
       <div class="card-head">
         <h2><span class="step-no">3</span>Docker 容器管理</h2>
@@ -330,28 +367,48 @@
         </div>
       </div>
       <div id="ctrDeployForm" class="ctr-form hidden">
-        <div class="row" style="flex-wrap: wrap; gap: 0 10px;">
-          <label class="field grow" style="min-width: 150px;"><span>容器名</span><input type="text" id="ctrName" placeholder="如 web" autocomplete="off" spellcheck="false"></label>
-          <label class="field grow" style="min-width: 210px;"><span>镜像</span><input type="text" id="ctrImage" placeholder="nginx:1.27" autocomplete="off" spellcheck="false"></label>
-          <label class="field" style="width: 150px;"><span>重启策略</span>
-            <select id="ctrRestart">
-              <option value="unless-stopped">unless-stopped</option>
-              <option value="always">always</option>
-              <option value="on-failure">on-failure</option>
-              <option value="no">no</option>
-            </select>
-          </label>
+        <div class="row" style="justify-content: space-between; align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 4px 12px;">
+          <label class="check"><input type="checkbox" id="ctrBulkMode"> 批量模式（每行一个容器）</label>
+          <span class="hint" style="margin: 0;">格式：容器名 | 镜像 | 端口 | 卷 | 环境变量(; 分隔) | 重启策略 | 网络，后 5 项可省略</span>
         </div>
-        <div class="row" style="flex-wrap: wrap; gap: 0 10px;">
-          <label class="field grow" style="min-width: 160px;"><span>端口映射（逗号分隔）</span><input type="text" id="ctrPorts" placeholder="80:80,443:443" autocomplete="off" spellcheck="false"></label>
-          <label class="field grow" style="min-width: 160px;"><span>卷挂载（逗号分隔）</span><input type="text" id="ctrVolumes" placeholder="/data/html:/usr/share/nginx/html" autocomplete="off" spellcheck="false"></label>
+        <div id="ctrSingleFields">
+          <div class="row" style="flex-wrap: wrap; gap: 0 10px;">
+            <label class="field grow" style="min-width: 150px;"><span>容器名</span><input type="text" id="ctrName" placeholder="如 web" autocomplete="off" spellcheck="false"></label>
+            <label class="field grow" style="min-width: 210px;"><span>镜像</span><input type="text" id="ctrImage" placeholder="nginx:1.27" autocomplete="off" spellcheck="false"></label>
+            <label class="field" style="width: 150px;"><span>重启策略</span>
+              <select id="ctrRestart">
+                <option value="unless-stopped">unless-stopped</option>
+                <option value="always">always</option>
+                <option value="on-failure">on-failure</option>
+                <option value="no">no</option>
+              </select>
+            </label>
+          </div>
+          <div class="row" style="flex-wrap: wrap; gap: 0 10px;">
+            <label class="field grow" style="min-width: 160px;"><span>端口映射（逗号分隔）</span><input type="text" id="ctrPorts" placeholder="80:80,443:443" autocomplete="off" spellcheck="false"></label>
+            <label class="field grow" style="min-width: 160px;"><span>卷挂载（逗号分隔）</span><input type="text" id="ctrVolumes" placeholder="/data/html:/usr/share/nginx/html" autocomplete="off" spellcheck="false"></label>
+          </div>
+          <div class="row" style="flex-wrap: wrap; gap: 0 10px;">
+            <label class="field grow" style="min-width: 180px;"><span>环境变量（每行 KEY=VALUE）</span><textarea id="ctrEnv" rows="2" placeholder="TZ=Asia/Shanghai"></textarea></label>
+            <label class="field grow" style="min-width: 140px;"><span>网络（可选）</span><input type="text" id="ctrNetwork" placeholder="默认 bridge" autocomplete="off" spellcheck="false"></label>
+          </div>
         </div>
-        <div class="row" style="flex-wrap: wrap; gap: 0 10px;">
-          <label class="field grow" style="min-width: 180px;"><span>环境变量（每行 KEY=VALUE）</span><textarea id="ctrEnv" rows="2" placeholder="TZ=Asia/Shanghai"></textarea></label>
-          <label class="field grow" style="min-width: 140px;"><span>网络（可选）</span><input type="text" id="ctrNetwork" placeholder="默认 bridge" autocomplete="off" spellcheck="false"></label>
-        </div>
+        <label class="field hidden" id="ctrBulkRow"><span>批量容器列表（每行一个，重复容器名会报错）</span>
+          <textarea id="ctrBulkText" rows="5" spellcheck="false" placeholder="web | nginx:1.27 | 80:80 | /data/html:/usr/share/nginx/html | TZ=Asia/Shanghai | unless-stopped&#10;redis | redis:7 | 6379:6379 | redis-data:/data | | always"></textarea>
+        </label>
         <div class="actions" style="margin: 2px 0 8px;">
           <button id="ctrDeployBtn" class="primary">拉取镜像并启动</button>
+        </div>
+      </div>
+      <div id="ctrBulkBar" class="ctr-bulk hidden">
+        <label class="check"><input type="checkbox" id="ctrSelectAll"> 全选</label>
+        <span class="ctr-sel-count" id="ctrSelCount">已选 0 个</span>
+        <div class="row" style="gap: 6px; flex-wrap: wrap;">
+          <button id="ctrBulkUpgrade" title="拉取各自当前镜像最新版并重建，失败自动回滚">批量升级</button>
+          <button id="ctrBulkRestart">批量重启</button>
+          <button id="ctrBulkStop">批量停止</button>
+          <button id="ctrBulkStart">批量启动</button>
+          <button id="ctrBulkRm" class="danger">批量删除</button>
         </div>
       </div>
       <div id="ctrList"><div class="empty">连接服务器后显示 Docker 容器（需已安装 Docker）。</div></div>
@@ -397,7 +454,10 @@
     <section class="card log-card">
       <div class="card-head">
         <h2>运行日志</h2>
-        <button id="clearLogBtn" class="ghost">清空显示</button>
+        <div class="row" style="gap: 8px;">
+          <button id="cancelBtn" class="danger hidden" title="中断当前正在执行的远端命令（部署/容器操作会尽量回滚）">取消任务</button>
+          <button id="clearLogBtn" class="ghost">清空显示</button>
+        </div>
       </div>
       <div id="logBox" class="log"></div>
     </section>
@@ -419,6 +479,8 @@ let profilesSig = "";
 let deployersSig = "";
 let selectedVersions = {};
 let containersSig = "";
+let selectedContainers = new Set();
+let batchSig = "";
 let lastAuditAt = null;
 let activeJobId = null;
 let notifiedJobId = null;
@@ -551,6 +613,31 @@ function renderDeployers(st) {
   }
 }
 
+function updateCtrBulkUI(st) {
+  if (!st) return;
+  const list = (st.connected && st.docker_installed && !st.containers_error && Array.isArray(st.containers)) ? st.containers : [];
+  const valid = new Set(list.map((c) => c.name));
+  for (const n of [...selectedContainers]) if (!valid.has(n)) selectedContainers.delete(n);
+  const bar = $("ctrBulkBar");
+  bar.classList.toggle("hidden", list.length === 0);
+  const boxes = [...$("ctrList").querySelectorAll("input.ctr-check")];
+  let checked = 0;
+  for (const b of boxes) {
+    const on = selectedContainers.has(b.dataset.name);
+    b.checked = on;
+    if (on) checked++;
+  }
+  $("ctrSelCount").textContent = "已选 " + checked + " 个";
+  const all = $("ctrSelectAll");
+  all.checked = boxes.length > 0 && checked === boxes.length;
+  all.indeterminate = checked > 0 && checked < boxes.length;
+  all.disabled = boxes.length === 0;
+  const locked = !!(st.job && st.job.running);
+  for (const id of ["ctrBulkUpgrade", "ctrBulkRestart", "ctrBulkStop", "ctrBulkStart", "ctrBulkRm"]) {
+    $(id).disabled = checked === 0 || locked;
+  }
+}
+
 function renderContainers(st) {
   const box = $("ctrList");
   const dockerOk = !!st.docker_installed;
@@ -559,6 +646,7 @@ function renderContainers(st) {
       containersSig = "disconnected";
       box.innerHTML = '<div class="empty">连接服务器后显示 Docker 容器（需已安装 Docker）。</div>';
     }
+    updateCtrBulkUI(st);
     return;
   }
   if (!dockerOk) {
@@ -566,17 +654,20 @@ function renderContainers(st) {
       containersSig = "nodocker";
       box.innerHTML = '<div class="empty">当前服务器未检测到 Docker，请先在左侧部署 Docker 环境。</div>';
     }
+    updateCtrBulkUI(st);
     return;
   }
   const sig = JSON.stringify([st.containers, st.containers_error]);
-  if (sig === containersSig) return;
+  if (sig === containersSig) { updateCtrBulkUI(st); return; }
   containersSig = sig;
   if (st.containers_error) {
     box.innerHTML = '<div class="empty">获取容器列表失败: ' + esc(st.containers_error) + '</div>';
+    updateCtrBulkUI(st);
     return;
   }
   if (!st.containers || !st.containers.length) {
     box.innerHTML = '<div class="empty">暂无容器，点击右上角「部署新容器」创建第一个。</div>';
+    updateCtrBulkUI(st);
     return;
   }
   let html = "";
@@ -586,7 +677,8 @@ function renderContainers(st) {
     const name = esc(c.name);
     const image = esc(c.image);
     html += '<div class="ctr-item">' +
-      '<div class="ctr-head"><span class="ctr-name">' + name + '</span>' +
+      '<div class="ctr-head"><input type="checkbox" class="ctr-check" data-name="' + name + '" title="选择容器">' +
+      '<span class="ctr-name">' + name + '</span>' +
       '<span class="ctr-state ' + cls + '">' + esc(c.state || "unknown") + '</span>' +
       '<span class="ctr-image">' + image + '</span></div>' +
       '<div class="ctr-meta">' + esc(c.status || "") + (c.ports ? ' · 端口 ' + esc(c.ports) : '') + '</div>' +
@@ -602,6 +694,7 @@ function renderContainers(st) {
       '</div></div>';
   }
   box.innerHTML = html;
+  updateCtrBulkUI(st);
 }
 
 function fmtKb(kb) {
@@ -698,7 +791,57 @@ function renderAudit(a) {
   box.innerHTML = html;
 }
 
+function batchItemState(b, x) {
+  if (x.ok) return { cls: "b-ok", text: "成功" };
+  if (x.error === "已取消") return { cls: "b-run", text: "已取消" };
+  if (x.error) return { cls: "b-fail", text: "失败" };
+  return b.running ? { cls: "b-run", text: "进行中" } : { cls: "b-fail", text: "未完成" };
+}
+
+function renderBatch(st) {
+  const card = $("batchCard");
+  const b = st.batch;
+  if (!b) {
+    if (batchSig !== "") { batchSig = ""; card.classList.add("hidden"); }
+    return;
+  }
+  const sig = JSON.stringify(b);
+  if (sig === batchSig) return;
+  batchSig = sig;
+  card.classList.remove("hidden");
+  const items = b.items || [];
+  const okN = items.filter((x) => x.ok).length;
+  const cancelN = items.filter((x) => !x.ok && x.error === "已取消").length;
+  const failN = items.filter((x) => !x.ok && x.error && x.error !== "已取消").length;
+  const status = b.running ? "运行中" : (b.cancelled ? "已取消" : "完成");
+  $("batchMeta").textContent = b.title + " · " + b.at + " · " + status;
+  $("batchSummary").innerHTML =
+    '<span class="chip pass">' + okN + ' 成功</span>' +
+    '<span class="chip fail">' + failN + ' 失败</span>' +
+    (cancelN ? '<span class="chip warn">' + cancelN + ' 已取消</span>' : '') +
+    '<span class="chip info">共 ' + items.length + ' 台</span>';
+  let html = '<thead><tr><th>主机</th><th>状态</th><th>详情</th><th>错误</th></tr></thead><tbody>';
+  for (const x of items) {
+    const s = batchItemState(b, x);
+    html += '<tr>' +
+      '<td>' + esc(x.target) + '</td>' +
+      '<td><span class="' + s.cls + '">' + s.text + '</span></td>' +
+      '<td>' + esc(x.detail || "") + '</td>' +
+      '<td>' + esc(x.error || "") + '</td>' +
+      '</tr>';
+  }
+  if (!items.length) {
+    html += '<tr><td colspan="4" class="hint">等待开始 ...</td></tr>';
+  }
+  html += '</tbody>';
+  $("batchTable").innerHTML = html;
+}
+
 function handleJobDone(job) {
+  if (job.cancelled) {
+    toast(job.title + "已取消", "warn");
+    return;
+  }
   if (job.error) {
     toast(job.title + "失败: " + job.error, "err");
     return;
@@ -706,8 +849,16 @@ function handleJobDone(job) {
   if (job.kind === "deploy") {
     const outs = (job.result && job.result.outcomes) || [];
     const failed = outs.filter((o) => !o.ok);
-    if (failed.length === 0) toast("部署完成：共 " + outs.length + " 项", "ok");
-    else toast("部署结束：" + (outs.length - failed.length) + " 成功 / " + failed.length + " 失败，详见日志", "warn");
+    const rolled = outs.filter((o) => o.rolled_back);
+    const cancelled = outs.some((o) => o.cancelled);
+    if (cancelled && failed.length === 0) {
+      toast("部署已取消", "warn");
+    } else if (failed.length === 0) {
+      toast("部署完成：共 " + outs.length + " 项", "ok");
+    } else {
+      toast("部署结束：" + (outs.length - failed.length) + " 成功 / " + failed.length + " 失败" +
+        (rolled.length ? "，" + rolled.length + " 项已自动回滚" : "") + "，详见日志", "warn");
+    }
   } else if (job.kind === "audit") {
     toast("端口防护复查完成", "ok");
   } else if (job.kind === "harden") {
@@ -721,8 +872,29 @@ function handleJobDone(job) {
     } else {
       toast("服务器时间与本机一致，无需校准", "ok");
     }
+  } else if (job.kind === "batch") {
+    const r = job.result || {};
+    const items = r.items || [];
+    const okN = items.filter((x) => x.ok).length;
+    const cancelN = items.filter((x) => !x.ok && x.error === "已取消").length;
+    const failN = items.length - okN - cancelN;
+    if (r.cancelled || cancelN) {
+      toast(job.title + "已取消：成功 " + okN + " / 共 " + items.length + " 台", "warn");
+    } else if (failN === 0) {
+      toast(job.title + "完成：全部成功（" + okN + " 台）", "ok");
+    } else {
+      toast(job.title + "结束：成功 " + okN + " / 失败 " + failN + " / 共 " + items.length + " 台，详见批量结果", "warn");
+    }
   } else if (job.kind === "container") {
-    toast(job.title + "完成", "ok");
+    const r = job.result || {};
+    if (Array.isArray(r.items)) {
+      const okN = typeof r.ok_count === "number" ? r.ok_count : r.items.filter((x) => x.ok).length;
+      const failN = typeof r.fail_count === "number" ? r.fail_count : (r.items.length - okN);
+      if (failN === 0) toast(job.title + "完成：全部成功（" + okN + " 个）", "ok");
+      else toast(job.title + "结束：成功 " + okN + " / 失败 " + failN + "，详见日志", "warn");
+    } else {
+      toast(job.title + "完成", "ok");
+    }
   } else if (job.kind === "containers") {
     toast("容器列表已刷新", "ok");
   }
@@ -741,6 +913,7 @@ function render(st) {
   renderDeployers(st);
   renderSystem(st);
   renderContainers(st);
+  renderBatch(st);
 
   if (st.audit && st.audit.at !== lastAuditAt) {
     lastAuditAt = st.audit.at;
@@ -788,6 +961,25 @@ function render(st) {
   document.querySelectorAll("#ctrList button").forEach((b) => { b.disabled = locked; });
   $("deployBtn").textContent = jobRunning && st.job.kind === "deploy" ? "部署中..." : "部署所选环境";
   $("auditBtn").textContent = jobRunning && st.job.kind === "audit" ? "复查中..." : (st.audit ? "重新复查" : "开始复查");
+
+  /* 取消任务按钮 */
+  const cancelBtn = $("cancelBtn");
+  cancelBtn.classList.toggle("hidden", !jobRunning);
+  const cancelling = !!(st.job && st.job.cancel_requested);
+  cancelBtn.disabled = !jobRunning || cancelling;
+  cancelBtn.textContent = cancelling ? "取消中..." : "取消任务";
+
+  /* 批量主机按钮 */
+  const hasTargets = !!$("batchTargets").value.trim();
+  const hasDeploySel = !!$("deployerList").querySelector("input:checked");
+  $("batchDetectBtn").disabled = locked || !hasTargets;
+  $("batchAuditBtn").disabled = locked || !hasTargets;
+  $("batchDeployBtn").disabled = locked || !hasTargets || !hasDeploySel;
+  $("batchSyncBtn").disabled = locked || !hasTargets;
+
+  /* 容器批量模式 / 批量操作栏 */
+  $("ctrDeployBtn").textContent = $("ctrBulkMode").checked ? "批量拉取并启动" : "拉取镜像并启动";
+  updateCtrBulkUI(st);
 }
 
 /* ---------------- 轮询 ---------------- */
@@ -892,8 +1084,12 @@ async function onDisconnect() {
   await refresh();
 }
 
+function checkedDeployerIds() {
+  return [...$("deployerList").querySelectorAll("input:checked")].map((i) => i.value);
+}
+
 async function onDeploy() {
-  const ids = [...$("deployerList").querySelectorAll("input:checked")].map((i) => i.value);
+  const ids = checkedDeployerIds();
   if (!ids.length) { toast("请先勾选要部署的环境", "warn"); return; }
   const versions = {};
   $("deployerList").querySelectorAll("select.ver-select").forEach((s) => {
@@ -911,6 +1107,16 @@ async function onDeploy() {
 }
 
 async function onContainerDeploy() {
+  if ($("ctrBulkMode").checked) {
+    const text = $("ctrBulkText").value.trim();
+    if (!text) { toast("请填写批量容器列表（每行一个容器）", "warn"); return; }
+    try {
+      await api("/api/containers/deploy-bulk", { text });
+      toast("已开始批量部署容器", "info");
+      await refresh();
+    } catch (e) { toast(e.message, "err"); }
+    return;
+  }
   const payload = {
     name: $("ctrName").value.trim(),
     image: $("ctrImage").value.trim(),
@@ -924,6 +1130,74 @@ async function onContainerDeploy() {
   try {
     await api("/api/containers/deploy", payload);
     toast("已开始部署容器 " + payload.name, "info");
+    await refresh();
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function onContainerBulk(action) {
+  const names = [...selectedContainers];
+  if (!names.length) { toast("请先勾选要操作的容器", "warn"); return; }
+  const labels = { upgrade: "升级", restart: "重启", stop: "停止", start: "启动", rm: "删除" };
+  const label = labels[action] || action;
+  const listText = names.join("、");
+  if (action === "rm") {
+    if (!confirm("删除选中的 " + names.length + " 个容器？\n\n" + listText + "\n\n将强制停止并删除容器（挂载的卷 / 宿主机目录不会被删除）。")) return;
+  } else if (action === "stop" || action === "restart") {
+    if (!confirm("确认" + label + "选中的 " + names.length + " 个容器？\n\n" + listText)) return;
+  } else if (action === "upgrade") {
+    if (!confirm("批量升级选中的 " + names.length + " 个容器？\n\n" + listText + "\n\n将拉取各自当前镜像最新版并重建；单个失败会自动回滚旧容器，不影响其余容器。")) return;
+  }
+  try {
+    if (action === "upgrade") {
+      await api("/api/containers/upgrade", { names, image: "", force: false });
+    } else {
+      await api("/api/containers/action", { names, action });
+    }
+    toast("已开始批量" + label + "（" + names.length + " 个容器）", "info");
+    await refresh();
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function onCancel() {
+  if (!confirm("确认取消当前正在执行的任务？\n\n将中断正在运行的远端命令；部署中的环境会尽量自动回滚已做的改动。")) return;
+  try {
+    await api("/api/cancel", {});
+    toast("已发送取消请求，等待当前命令中断 ...", "info");
+    await refresh();
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function onBatch(action) {
+  const targets = $("batchTargets").value.trim();
+  if (!targets) { toast("请填写批量主机清单（每行一个）", "warn"); return; }
+  const versions = {};
+  $("deployerList").querySelectorAll("select.ver-select").forEach((s) => { versions[s.dataset.id] = s.value; });
+  const payload = {
+    action,
+    targets,
+    auth: authMode,
+    user: $("user").value.trim() || "root",
+    port: parseInt($("port").value || "22", 10),
+    key_path: $("keyPath").value.trim(),
+    password: $("password").value || null,
+    sudo_password: $("sudoPassword").value || null,
+    mirror: $("mirrorCn").checked ? "cn" : "none",
+    node_major: versions.nodejs || "24",
+    versions,
+    hwclock: $("timeHwclock").checked,
+  };
+  const titles = { detect: "批量检测", audit: "批量复查", deploy: "批量部署", synctime: "批量同步时间" };
+  if (action === "deploy") {
+    const ids = checkedDeployerIds();
+    if (!ids.length) { toast("请先在「选择部署环境」中勾选要部署的环境", "warn"); return; }
+    payload.ids = ids;
+    if (!confirm("将在多台主机上部署所选环境：" + ids.join("、") + "\n\n逐台顺序执行，单台失败会自动回滚该台本次改动，不影响其余主机。\n\n确认继续？")) return;
+  } else if (action === "synctime") {
+    if (!confirm("将把清单中每台服务器的系统时间校准为本机当前时间" + (payload.hwclock ? "（并写入硬件时钟）" : "（不写入硬件时钟）") + "。\n\n确认继续？")) return;
+  }
+  try {
+    await api("/api/batch", payload);
+    toast("已开始" + (titles[action] || action), "info");
     await refresh();
   } catch (e) { toast(e.message, "err"); }
 }
@@ -1054,16 +1328,49 @@ function bindEvents() {
     catch (e) { toast(e.message, "err"); }
   });
   $("ctrDeployBtn").addEventListener("click", onContainerDeploy);
+  $("ctrBulkMode").addEventListener("change", () => {
+    const on = $("ctrBulkMode").checked;
+    $("ctrSingleFields").classList.toggle("hidden", on);
+    $("ctrBulkRow").classList.toggle("hidden", !on);
+    if (lastState) render(lastState);
+  });
   $("ctrList").addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-ctr-act]");
     if (btn) onContainerAct(btn.dataset.ctrAct, btn.dataset.name, btn.dataset.image || "");
   });
+  $("ctrList").addEventListener("change", (e) => {
+    const cb = e.target.closest("input.ctr-check");
+    if (!cb) return;
+    if (cb.checked) selectedContainers.add(cb.dataset.name);
+    else selectedContainers.delete(cb.dataset.name);
+    updateCtrBulkUI(lastState);
+  });
+  $("ctrSelectAll").addEventListener("change", () => {
+    const on = $("ctrSelectAll").checked;
+    selectedContainers.clear();
+    if (on && lastState && Array.isArray(lastState.containers)) {
+      for (const c of lastState.containers) selectedContainers.add(c.name);
+    }
+    updateCtrBulkUI(lastState);
+  });
+  $("ctrBulkUpgrade").addEventListener("click", () => onContainerBulk("upgrade"));
+  $("ctrBulkRestart").addEventListener("click", () => onContainerBulk("restart"));
+  $("ctrBulkStop").addEventListener("click", () => onContainerBulk("stop"));
+  $("ctrBulkStart").addEventListener("click", () => onContainerBulk("start"));
+  $("ctrBulkRm").addEventListener("click", () => onContainerBulk("rm"));
   $("ctrLogsClose").addEventListener("click", () => { $("ctrLogsBox").classList.add("hidden"); });
   $("auditBtn").addEventListener("click", onAudit);
   $("firewallBtn").addEventListener("click", () => onHarden("firewall"));
   $("sshBtn").addEventListener("click", () => onHarden("ssh"));
   $("timeSyncBtn").addEventListener("click", onTimeSync);
+  $("cancelBtn").addEventListener("click", onCancel);
   $("clearLogBtn").addEventListener("click", () => { $("logBox").innerHTML = ""; });
+  $("batchDetectBtn").addEventListener("click", () => onBatch("detect"));
+  $("batchAuditBtn").addEventListener("click", () => onBatch("audit"));
+  $("batchDeployBtn").addEventListener("click", () => onBatch("deploy"));
+  $("batchSyncBtn").addEventListener("click", () => onBatch("synctime"));
+  $("batchTargets").addEventListener("input", () => { if (lastState) render(lastState); });
+  $("deployerList").addEventListener("change", () => { if (lastState) render(lastState); });
 }
 
 (async function init() {

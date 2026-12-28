@@ -33,6 +33,7 @@ class Fail2banDeployer(Deployer):
     description = "安装并启用 fail2ban，写入 sshd jail（5 次失败封禁 1 小时）"
     order = 70
     service_units = ("fail2ban",)
+    managed_files = ("/etc/fail2ban/jail.local",)
 
     def detect(self, ctx: DeployContext):
         if not has_command(ctx.ssh, "fail2ban-client"):

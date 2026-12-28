@@ -41,6 +41,7 @@ class DockerDeployer(Deployer):
     )
     default_version = ""
     default_label = "最新稳定版（脚本自动选择）"
+    managed_files = ("/etc/docker/daemon.json",)
 
     def detect(self, ctx: DeployContext):
         return cmd_version(ctx.ssh, "docker --version")

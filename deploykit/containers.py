@@ -706,3 +706,148 @@ def container_action(ctx: DeployContext, name: str, action: str) -> dict:
     if res.rc != 0:
         raise DeployError(f"容器{ACTION_LABELS[action]}失败: {_tail(res.out)}")
     return {"name": name, "action": action}
+
+
+# ====================================================================== 批量操作
+def validate_names(names: Any) -> list[str]:
+    """校验并去重容器名列表（保持顺序）；支持逗号分隔字符串。"""
+    if isinstance(names, str):
+        raw = [x.strip() for x in names.split(",") if x.strip()]
+    elif isinstance(names, (list, tuple)):
+        raw = [str(x).strip() for x in names if str(x).strip()]
+    else:
+        raw = []
+    if not raw:
+        raise ValueError("请至少选择一个容器")
+    out: list[str] = []
+    for n in raw:
+        v = validate_name(n)
+        if v not in out:
+            out.append(v)
+    return out
+
+
+def parse_bulk_specs(text: str) -> list[dict]:
+    """解析批量部署文本：每行一个容器，字段用 | 分隔（后 5 个可省略）：
+
+        容器名 | 镜像 | 端口 | 卷 | 环境变量(; 分隔 KEY=VALUE) | 重启策略 | 网络
+
+    空行和 # 开头的行会被忽略。
+    """
+    specs: list[dict] = []
+    for lineno, raw in enumerate((text or "").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 2:
+            raise ValueError(f"第 {lineno} 行格式错误: 至少需要「容器名 | 镜像」（字段用 | 分隔）")
+        if len(parts) > 7:
+            raise ValueError(f"第 {lineno} 行字段过多（最多 7 个: 容器名|镜像|端口|卷|环境变量|重启策略|网络）")
+        parts += [""] * (7 - len(parts))
+        name, image, ports, volumes, env, restart, network = parts
+        spec = {
+            "name": name,
+            "image": image,
+            "ports": ports,
+            "volumes": volumes,
+            "env": [x.strip() for x in env.split(";") if x.strip()],
+            "restart": restart or "unless-stopped",
+            "network": network,
+        }
+        try:
+            specs.append(validate_deploy_spec(spec))
+        except ValueError as e:
+            raise ValueError(f"第 {lineno} 行: {e}") from e
+    if not specs:
+        raise ValueError("没有可部署的容器（每行格式: 容器名 | 镜像 | 端口 | 卷 | 环境变量 | 重启策略 | 网络）")
+    names = [s["name"] for s in specs]
+    dup = sorted({n for n in names if names.count(n) > 1})
+    if dup:
+        raise ValueError(f"批量部署中存在重复容器名: {', '.join(dup)}")
+    return specs
+
+
+def validate_spec_list(specs: Any) -> list[dict]:
+    """校验批量部署的 spec 列表（GUI 直接传 JSON 数组时用）。"""
+    if not isinstance(specs, (list, tuple)) or not specs:
+        raise ValueError("请提供至少一个容器配置")
+    out: list[dict] = []
+    names: list[str] = []
+    for i, raw in enumerate(specs, 1):
+        if not isinstance(raw, dict):
+            raise ValueError(f"第 {i} 项不是对象")
+        try:
+            spec = validate_deploy_spec(raw)
+        except ValueError as e:
+            raise ValueError(f"第 {i} 项: {e}") from e
+        if spec["name"] in names:
+            raise ValueError(f"重复的容器名: {spec['name']}")
+        names.append(spec["name"])
+        out.append(spec)
+    return out
+
+
+def deploy_containers(ctx: DeployContext, specs: list[dict]) -> dict:
+    """顺序部署多个容器；单项失败不影响其余项，返回逐项结果。"""
+    specs = validate_spec_list(specs)
+    items: list[dict] = []
+    for spec in specs:
+        name = spec["name"]
+        ctx.log(f"[批量] 部署容器 {name}（镜像 {spec['image']}）...")
+        try:
+            res = deploy_container(ctx, spec)
+            items.append({"name": name, "ok": True, "result": res})
+            ctx.log(f"[批量] 容器 {name} 部署成功")
+        except Exception as e:
+            items.append({"name": name, "ok": False, "error": str(e)})
+            ctx.log(f"[批量] 容器 {name} 部署失败: {e}")
+    ok_count = sum(1 for x in items if x["ok"])
+    return {"items": items, "ok_count": ok_count, "fail_count": len(items) - ok_count}
+
+
+def upgrade_containers(
+    ctx: DeployContext,
+    names: Any,
+    *,
+    image: str | None = None,
+    tag: str | None = None,
+    force: bool = False,
+) -> dict:
+    """顺序升级多个容器（各自拉取当前镜像最新版；失败自动回滚旧容器，不影响其余项）。"""
+    name_list = validate_names(names)
+    items: list[dict] = []
+    for name in name_list:
+        ctx.log(f"[批量] 升级容器 {name} ...")
+        try:
+            res = upgrade_container(ctx, name, image=image or None, tag=tag or None, force=force)
+            items.append({"name": name, "ok": True, "changed": bool(res.get("changed")), "result": res})
+            if res.get("changed"):
+                ctx.log(f"[批量] 容器 {name} 已升级: {res.get('old_image')} → {res.get('new_image')}")
+            else:
+                ctx.log(f"[批量] 容器 {name} 镜像已是最新，无需升级")
+        except Exception as e:
+            items.append({"name": name, "ok": False, "error": str(e)})
+            ctx.log(f"[批量] 容器 {name} 升级失败: {e}")
+    ok_count = sum(1 for x in items if x["ok"])
+    return {"items": items, "ok_count": ok_count, "fail_count": len(items) - ok_count}
+
+
+def container_actions(ctx: DeployContext, names: Any, action: str) -> dict:
+    """对多个容器执行同一操作（start/stop/restart/rm）；单项失败不影响其余项。"""
+    action = str(action or "").strip().lower()
+    if action not in ACTIONS:
+        raise ValueError(f"不支持的容器操作: {action}")
+    name_list = validate_names(names)
+    label = ACTION_LABELS[action]
+    items: list[dict] = []
+    for name in name_list:
+        try:
+            res = container_action(ctx, name, action)
+            items.append({"name": name, "ok": True, "result": res})
+            ctx.log(f"[批量] 容器 {name} 已{label}")
+        except Exception as e:
+            items.append({"name": name, "ok": False, "error": str(e)})
+            ctx.log(f"[批量] 容器 {name} {label}失败: {e}")
+    ok_count = sum(1 for x in items if x["ok"])
+    return {"items": items, "ok_count": ok_count, "fail_count": len(items) - ok_count}

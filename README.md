@@ -1,6 +1,8 @@
 # DeployKit
 
-服务器快速部署 + 部署后基础端口防护复查工具。提供**命令行**（`deploy.py`）和**图形界面**（`deploy_gui.py`，本地 Web UI，浏览器打开即用）两种入口。SSH 支持**密钥**或**密码**登录，连上后选择要部署的主流环境（可选版本），部署完自动做一轮端口/SSH/防火墙复查，可选一键基础加固；另带 **Docker 容器管理**（列表、部署、升级、替换、日志、启停删除，升级/替换失败自动回滚）。部署器与复查项均为插件式结构，新增功能只需放一个 `.py` 文件。
+[![CI](https://github.com/boy1314zero/deploykit/actions/workflows/ci.yml/badge.svg)](https://github.com/boy1314zero/deploykit/actions/workflows/ci.yml)
+
+服务器快速部署 + 部署后基础端口防护复查工具。提供**命令行**（`deploy.py`）和**图形界面**（`deploy_gui.py`，本地 Web UI，浏览器打开即用）两种入口。SSH 支持**密钥**或**密码**登录，连上后选择要部署的主流环境（可选版本），部署完自动做一轮端口/SSH/防火墙复查，可选一键基础加固；另带 **Docker 容器管理**（列表、部署、升级、替换、日志、启停删除，升级/替换失败自动回滚）、**批量主机**（一次对多台服务器检测/复查/部署/同步时间）、**任务取消**与**部署失败自动回滚**。部署器与复查项均为插件式结构，新增功能只需放一个 `.py` 文件。
 
 ## 环境要求
 
@@ -56,15 +58,16 @@ python deploy_gui.py --port 9000 --no-browser
 界面流程与命令行一致，五步卡片式布局：
 
 1. **连接服务器**：下拉选择已保存配置或新建；密钥 / 密码切换；私钥路径可直接填写，也可点右侧「选择…」唤起系统原生文件选择窗口（Windows 使用系统 API 的原生对话框，macOS / Linux 用系统对话框），选完自动填入，项目 `keys\` 内的密钥自动记为相对路径；可填写 sudo 密码；勾选「连接成功后保存此配置」（密码默认不存，勾选后才以 base64 混淆保存）。连接成功后自动做**环境检测**：系统信息卡片显示发行版/内核/包管理器以及「已安装环境 N / 7（M 个服务运行中）」，并每 3 秒采样一次主机的**运行内存**（已用/总量、占比进度条，含 Swap）与**存储**（`/` 分区已用/总量、占比进度条，≥75% 变黄、≥90% 变红），日志打印检测摘要
-2. **选择部署环境**：每个环境带状态徽标——`已安装 · 运行中`（绿）、`已安装 · 未启动`（黄，部署时会自动启动服务）、`已安装`（无常驻服务，如 Node.js / Python）；未安装的不显示徽标。每个环境条目右侧有版本下拉框（Docker 26/27/28/29、Node 18/20/22/24、Nginx stable/mainline、MySQL 8.0/8.4 LTS/9.7 LTS、Python 3.10–3.14，或保持默认），可同时勾选「使用国内镜像源」；点击「部署所选环境」；已安装的环境会自动跳过安装，只做必要收尾配置
-3. **Docker 容器管理**：连接后若已安装 Docker 自动列出全部容器（状态、镜像、状态描述、端口），支持刷新、部署新容器（容器名/镜像/端口/卷/环境变量/重启策略/网络）、升级（拉新镜像后保留配置重建，失败自动回滚）、替换（按当前配置换镜像重建，失败自动回滚）、查看最近 200 行日志、启动/停止/重启/强制删除
+1b. **批量主机（可选）**：在「批量主机」卡片按行填写主机清单（`host` / `host:port` / `user@host:port`，`#` 注释，最多 100 台），沿用上方连接的认证方式、用户名与端口，点「批量检测 / 批量复查 / 批量部署所选 / 批量同步时间」逐台顺序执行；右侧出现「批量结果」卡片，逐台显示成功/失败/进行中/已取消、详情与错误，单台失败不影响其余主机。批量部署使用左侧勾选的环境与版本，失败同样自动回滚；批量同步时间沿用硬件时钟勾选框
+2. **选择部署环境**：每个环境带状态徽标——`已安装 · 运行中`（绿）、`已安装 · 未启动`（黄，部署时会自动启动服务）、`已安装`（无常驻服务，如 Node.js / Python）；未安装的不显示徽标。每个环境条目右侧有版本下拉框（Docker 26/27/28/29、Node 18/20/22/24、Nginx stable/mainline、MySQL 8.0/8.4 LTS/9.7 LTS、Python 3.10–3.14，或保持默认），可同时勾选「使用国内镜像源」；点击「部署所选环境」；已安装的环境会自动跳过安装，只做必要收尾配置。部署项失败或被取消时自动回滚本次改动（见下文「任务取消与部署失败回滚」）
+3. **Docker 容器管理**：连接后若已安装 Docker 自动列出全部容器（状态、镜像、状态描述、端口），支持刷新、部署新容器（容器名/镜像/端口/卷/环境变量/重启策略/网络；勾选「批量模式」可每行一个容器批量部署）、升级（拉新镜像后保留配置重建，失败自动回滚）、替换（按当前配置换镜像重建，失败自动回滚）、查看最近 200 行日志、启动/停止/重启/强制删除。列表每项带勾选框，勾选后可「批量升级 / 批量重启 / 批量停止 / 批量启动 / 批量删除」（支持全选，单项失败不影响其余容器，批量升级失败自动回滚旧容器）
 4. **端口防护复查**：连接后点击「开始复查」，按 `FAIL / WARN / PASS / INFO` 彩色卡片列出结果与修复建议，顶部有汇总计数
-5. **基础加固（可选）**：「防火墙基线加固」「SSH 加固」「同步服务器时间」按钮，加固/改时间前弹出确认说明，加固完成后自动重新复查；下方是实时滚动的运行日志（含远端命令输出）。时间同步以**本机当前时间**为准校准服务器系统时钟（时区不变），相差 ≤1 秒时跳过；「同步时同时写入硬件时钟（hwclock）」复选框默认勾选，取消后只校准系统时钟不写硬件时钟；随后重启正在运行的 NTP / chrony / timesyncd 服务继续自动校时
+5. **基础加固（可选）**：「防火墙基线加固」「SSH 加固」「同步服务器时间」按钮，加固/改时间前弹出确认说明，加固完成后自动重新复查；下方是实时滚动的运行日志（含远端命令输出）。时间同步以**本机当前时间**为准校准服务器系统时钟（时区不变），相差 ≤1 秒时跳过；「同步时同时写入硬件时钟（hwclock）」复选框默认勾选，取消后只校准系统时钟不写硬件时钟；随后重启正在运行的 NTP / chrony / timesyncd 服务继续自动校时。任务运行期间日志卡片右上角出现「取消任务」按钮，点击并确认后立即关闭当前 SSH 通道中断远端命令（部署/容器操作会尽量自动回滚已做的改动）
 
 说明：
 
 - 服务只监听 `127.0.0.1`，所有 POST 接口校验页面内嵌的随机 `X-Token` 请求头，避免被其他网页跨站调用
-- 部署 / 复查 / 加固在后台线程执行，同一时间只允许一个任务；任务进行中按钮自动禁用，状态显示在顶栏
+- 部署 / 复查 / 加固 / 批量 / 容器操作在后台线程执行，同一时间只允许一个任务；任务进行中按钮自动禁用，状态显示在顶栏
 - 页面每 450ms 轮询增量状态（日志按序号增量拉取），连接断开或服务退出不影响已保存配置
 - 更新代码后必须**重启 GUI 进程**（关闭启动窗口后重新运行 `deploy_gui.bat` / `deploy_gui.py`）；页面会从磁盘读取最新 `index.html`，若检测到服务端仍是旧代码会在顶部显示提示条，接口不存在时也会提示「服务端版本过旧，请关闭并重新启动 DeployKit GUI」
 
@@ -114,11 +117,43 @@ python deploy.py synctime -H 203.0.113.10 -u root
 python deploy.py synctime -H 203.0.113.10 -u root --no-hwclock
 python deploy.py time -H 203.0.113.10 -u root --json
 
+# 批量主机：-H 逗号分隔，或用 --hosts-file 指定清单（每行 host / host:port / user@host:port，# 注释）
+python deploy.py run -H 203.0.113.10,203.0.113.11 -e docker,nginx --versions docker=27
+python deploy.py run --hosts-file hosts.txt -e all --mirror cn --fix --allow-ports 80,443
+python deploy.py audit --hosts-file hosts.txt --json
+python deploy.py synctime --hosts-file hosts.txt --no-hwclock
+
+# 部署失败时不自动回滚（默认开启自动回滚）
+python deploy.py run -H 203.0.113.10 -e docker --no-rollback
+
 # 查看可用部署器/复查项、管理已保存连接
 python deploy.py list
 python deploy.py profiles
 python deploy.py profiles rm root@203.0.113.10
 ```
+
+### 批量主机（CLI）
+
+- 主机清单每行一个：`host`、`host:port`、`user@host`、`user@host:port`；空行与 `#` 开头的行忽略；自动去重（忽略大小写与用户名/端口完全相同的项），上限 100 台
+- `-H` 与 `--hosts-file` 可以同时使用（合并去重）；`run` / `audit` / `synctime` / `containers list|images` 都支持
+- 认证方式（`--auth` / `-k` / `--password` / `--sudo-password`）、默认用户名（`-u`）与默认端口（`-P`）对所有主机生效，清单里的 `user@` / `:port` 可逐台覆盖
+- 逐台**顺序**执行：单台连接或执行失败只记录该台错误，不影响其余主机；批量结果末尾汇总「共 N 台：成功 x / 失败 y」，任意一台失败退出码为 `1`
+- `--json` 时多台输出为数组（每项含 `host` / `target` / `ok` / `error` / `system` / `counts` / `findings` / `outcomes`），单台仍为对象
+- `containers` 的变更操作（deploy / upgrade / replace / start / stop / restart / rm）不支持多主机，会直接报错；批量仅支持 `list` / `images`
+- 密码登录批量执行时建议用环境变量 `DEPLOYKIT_PASSWORD`，避免密码进入命令行历史
+
+### 任务取消与部署失败回滚
+
+- **取消任务**：GUI 日志卡片右上角「取消任务」（`POST /api/cancel`），或 CLI 中按 `Ctrl+C`。取消会立即关闭当前活动 SSH 通道，使正在等待的远端命令中断（`SSHCancelled` 异常），随后：
+  - 当前部署项回滚本次已做的改动，后续未执行的部署项标记为「未执行（前序任务已取消）」
+  - 批量主机模式下不再连接后续主机，当前主机标记为「已取消」
+  - 容器部署/升级/替换/批量操作中断后，任务结束并记录为已取消；容器重建本身已有旧容器备份回滚保护
+- **部署失败自动回滚**：每个部署项执行前记录快照（是否已安装、已安装软件包集合、部署器声明的受管配置文件内容、首个 systemd 服务运行状态），部署抛异常或被取消时撤销本次改动：
+  - 软件包：只卸载**本次新增**的包（apt `purge` / dnf、yum、zypper `remove`）
+  - 受管配置文件：本次新建的删除，被改写的恢复原内容（各部署器通过 `managed_files` 声明，如 `/etc/docker/daemon.json`、nginx 官方源文件、`/etc/pip.conf`、`/etc/fail2ban/jail.local` 等）
+  - 服务：部署前在运行、部署后被停掉的服务重新启动；部署前未运行却被启动的服务停止
+  - 回滚结果写入日志与部署结果（`rolled_back` / `rollback_message`）；`--no-rollback` 可关闭（跳过快照与回滚）
+- **回滚边界**：只撤销工具声明和可识别的改动，不删除业务数据目录/容器卷，不处理非 systemd 服务，不还原包管理器缓存；快照读取失败的项目标记为未知并在回滚时跳过（不会误删）。被强制中断的安装命令（如 apt/dpkg）极端情况下可能留下未完成的包状态，需要手动执行 `dpkg --configure -a` / `apt-get -f install` 修复后再重试
 
 ### Docker 容器管理（CLI）
 
@@ -146,6 +181,18 @@ python deploy.py containers -H 203.0.113.10 logs web --tail 100
 python deploy.py containers -H 203.0.113.10 restart web
 python deploy.py containers -H 203.0.113.10 stop web
 python deploy.py containers -H 203.0.113.10 rm web
+
+# 多容器：容器名用逗号分隔（批量升级 / 重启 / 停止 / 启动 / 删除），单项失败不影响其余容器
+python deploy.py containers -H 203.0.113.10 upgrade web,api,db
+python deploy.py containers -H 203.0.113.10 restart web,api
+python deploy.py containers -H 203.0.113.10 rm old1,old2
+
+# 批量部署：从文件读取容器清单（每行 容器名|镜像|端口|卷|环境变量(; 分隔)|重启策略|网络，后 5 项可省略；也支持 JSON 数组）
+python deploy.py containers -H 203.0.113.10 deploy --spec-file containers.txt
+python deploy.py containers -H 203.0.113.10 deploy --spec-file containers.json --json
+
+# 多主机查看容器 / 镜像（变更操作需逐台执行）
+python deploy.py containers --hosts-file hosts.txt list --json
 ```
 
 安全重建流程：`docker stop 旧容器` → 改名为备份 → 用原配置 `docker run` 新容器 → 若旧容器原本在运行则校验新容器保持运行 → 删除备份。任意一步失败会自动删除新容器、把旧容器改回原名并重新启动；挂载的卷/宿主机目录不受影响，但**容器内未挂载的数据会在重建时丢失**。重建会尽量还原端口、bind/命名卷挂载、环境变量、重启策略、网络（含额外网络）、标签、命令、工作目录、用户、特权/能力、设备、安全选项、extra hosts、只读根文件系统、TTY 等配置（不还原自定义 entrypoint 与容器内匿名层数据）。由 `docker compose` 管理的容器也可以升级/替换，但之后建议仍以 compose 配置为准。
@@ -230,10 +277,12 @@ deploykit/
   cli.py                     参数解析 + 交互向导 + 非交互执行
   gui_server.py              GUI 服务端（标准库 HTTP + 后台任务 + 状态快照）
   gui_static/index.html      GUI 前端页面（单文件 HTML/CSS/JS）
-  core.py                    部署/复查编排与报告输出
-  containers.py              Docker 容器管理：列表/部署/升级/替换/日志/启停删除（安全重建+回滚）
+  core.py                    部署/复查编排与报告输出（含失败/取消时自动回滚）
+  rollback.py                部署前快照与失败回滚（软件包 / 受管文件 / 服务状态）
+  batch.py                   批量主机目标解析（host / host:port / user@host:port，去重与校验）
+  containers.py              Docker 容器管理：列表/部署/升级/替换/日志/启停删除（安全重建+回滚；多容器批量操作）
   picker.py                  本机文件选择对话框（GUI 选择私钥路径；Windows 原生 API / macOS / Linux）
-  ssh.py                     SSHSession：密钥/密码认证、sudo 提权、流式输出、文件读写
+  ssh.py                     SSHSession：密钥/密码认证、sudo 提权、流式输出、文件读写、任务取消
   system.py                  远端系统探测与主机资源（内存/磁盘）采集
   timesync.py                服务器时间同步（以本机时间为准校准系统时钟、写入硬件时钟、重启 NTP）
   config.py                  数据目录与连接配置持久化（data/profiles.json，密钥路径解析）
@@ -243,6 +292,7 @@ deploykit/
   deployers/                 部署器（base.py + 各环境）
   checks/                    复查项（base.py + ports/sshd/firewall）
 examples/plugin_example.py   插件示例
+.github/workflows/ci.yml     GitHub Actions CI（Ubuntu/Windows + Python 3.9/3.12 跑全部单元测试）
 tests/                       单元测试 + mock SSH 集成测试 + GUI API 测试 + 便携化测试
 ```
 
@@ -260,13 +310,19 @@ tests/                       单元测试 + mock SSH 集成测试 + GUI API 测�
 python -m unittest discover -s tests -v
 ```
 
+CI：`.github/workflows/ci.yml` 在 push / PR 到 `main` 时自动运行（ubuntu-latest Python 3.9 & 3.12，windows-latest Python 3.12），执行 `compileall` 语法检查与全量单元测试。
+
 - `tests/test_parsers.py`：ss/netstat、sshd、ufw/firewalld/iptables 解析与复查结论
 - `tests/test_mock_ssh.py`：本地起 mock SSH 服务端，验证密码/密钥认证、命令执行、多行脚本、流式输出、超时、系统探测
+- `tests/test_cancel.py`：真实 mock SSH 会话中取消长命令/多行脚本（`SSHCancelled`、取消标记一次性消费、取消后可继续执行）、GUI `AppState.cancel_job` 流程
+- `tests/test_rollback.py`：部署前快照、软件包卸载（仅本次新增）、受管文件删除/恢复、服务状态恢复、回滚失败上报、`run_deployers` 失败回滚/取消停止后续/`rollback=False`
+- `tests/test_batch.py`：主机清单解析与校验（各格式、注释、去重、行号报错、上限）、`-H`/`--hosts-file` 合并、CLI 批量 `run`/`audit`/`synctime` 的 JSON 输出与退出码
 - `tests/test_gui_server.py`：mock SSH + 真实 HTTP 请求，验证 GUI 页面下发、令牌校验、连接、增量日志、复查任务、断开等接口
+- `tests/test_gui_batch.py`：GUI 新增能力（取消接口、批量检测/复查/部署/同步时间/部分失败/取消、多容器部署/升级/动作接口、前端新控件断言）
 - `tests/test_portable.py`：数据目录跟随项目、`DEPLOYKIT_HOME` 覆盖、旧配置回退、密钥相对路径解析与保存、`keys\` 默认密钥优先；bat 启动器引号/CRLF/`paramiko` 校验断言、剥离 PATH 后 `runtime\python.exe` 导入依赖
 - `tests/test_inventory.py`：环境盘点（已安装/运行中/未启动/无常驻服务、非 systemd、detect 异常）、`probe_service`、已安装时跳过重复安装（nginx / docker）
 - `tests/test_versions.py`：版本选项声明与校验、Docker/Node/Nginx/MySQL/Python 指定版本安装脚本与失败回退、CLI `--versions` 解析与交互选择、GUI 版本快照与参数透传
-- `tests/test_containers.py`：容器参数校验、inspect 配置还原、部署/升级（含无变化跳过与失败回滚）/替换/启停删除/日志、CLI 子命令解析、GUI 容器接口与日志获取
+- `tests/test_containers.py`：容器参数校验、inspect 配置还原、部署/升级（含无变化跳过与失败回滚）/替换/启停删除/日志、多容器校验与批量操作（部分失败隔离）、`--spec-file` 解析、CLI 子命令解析、GUI 容器接口与日志获取
 - `tests/test_picker.py`：本机文件选择器（Windows 原生 API 符号、Linux zenity/kdialog、macOS 取消与返回、平台分发、超时传播）
 - `tests/test_system.py`：主机资源采集脚本、`/proc/meminfo` 与 `df -Pk /` 解析、占用百分比与摘要文本、只读调用参数
 - `tests/test_timesync.py`：服务器时间同步（偏快/偏慢校准、≤1 秒跳过、hwclock 开关/缺失/失败、NTP 重启结果、sudo 失败报错、CLI `synctime`/`time`、`--no-hwclock` 与 `--json` 输出）

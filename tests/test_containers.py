@@ -1,8 +1,11 @@
 """Docker 容器管理测试：参数校验、配置还原、部署/升级/替换/回滚与 CLI/GUI 集成。"""
 
+import contextlib
+import io
 import json
 import os
 import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -13,19 +16,25 @@ from deploykit import cli
 from deploykit.containers import (
     build_run_args,
     container_action,
+    container_actions,
     container_logs,
     deploy_container,
+    deploy_containers,
     extract_container_spec,
     list_containers,
     list_images,
     merge_env,
     normalize_image,
+    parse_bulk_specs,
     parse_env_entries,
     parse_ports_spec,
     parse_volumes_spec,
     replace_container,
     upgrade_container,
+    upgrade_containers,
     validate_deploy_spec,
+    validate_names,
+    validate_spec_list,
 )
 from deploykit.deployers import DeployContext, DeployError
 from deploykit.gui_server import AppState
@@ -410,6 +419,243 @@ class TestCliAndGui(unittest.TestCase):
                 time.sleep(0.02)
         self.assertIsNone(state.job["error"], state.job)
         self.assertEqual(state.job["result"], {"containers": [{"name": "web"}]})
+
+
+class TestMultiContainer(unittest.TestCase):
+    def test_validate_names(self):
+        self.assertEqual(validate_names(["web", "db", "web"]), ["web", "db"])
+        self.assertEqual(validate_names("web, db ,web"), ["web", "db"])
+        self.assertEqual(validate_names(("a", "b")), ["a", "b"])
+        for bad in ([], "", " , ", None, 123):
+            with self.assertRaises(ValueError) as cm:
+                validate_names(bad)
+            self.assertIn("至少选择一个容器", str(cm.exception))
+        with self.assertRaises(ValueError):
+            validate_names(["web", "bad name"])
+
+    def test_parse_bulk_specs(self):
+        text = "\n".join(
+            [
+                "# 注释行",
+                "",
+                "web | nginx:1.27",
+                "  redis | redis:7 | 6379:6379 | redis-data:/data | A=1; B=2 | always | mynet  ",
+            ]
+        )
+        specs = parse_bulk_specs(text)
+        self.assertEqual([s["name"] for s in specs], ["web", "redis"])
+        web = specs[0]
+        self.assertEqual((web["name"], web["image"], web["ports"], web["volumes"], web["env"]), ("web", "nginx:1.27", [], [], []))
+        self.assertEqual(web["restart"], "unless-stopped")
+        self.assertEqual(web["network"], "")
+        self.assertEqual(web["command"], [])
+        redis = specs[1]
+        self.assertEqual(redis["image"], "redis:7")
+        self.assertEqual(redis["ports"], ["6379:6379"])
+        self.assertEqual(redis["volumes"], ["redis-data:/data"])
+        self.assertEqual(redis["env"], ["A=1", "B=2"])
+        self.assertEqual(redis["restart"], "always")
+        self.assertEqual(redis["network"], "mynet")
+
+    def test_parse_bulk_specs_errors(self):
+        with self.assertRaises(ValueError) as cm:
+            parse_bulk_specs("\n\nonlyname\n")
+        self.assertIn("第 3 行", str(cm.exception))
+        self.assertIn("至少需要", str(cm.exception))
+        with self.assertRaises(ValueError) as cm:
+            parse_bulk_specs("a|b|1:1|/a:/a|K=V|always|net|extra")
+        self.assertIn("字段过多", str(cm.exception))
+        with self.assertRaises(ValueError) as cm:
+            parse_bulk_specs("bad name | nginx:1.27")
+        self.assertIn("第 1 行", str(cm.exception))
+        with self.assertRaises(ValueError) as cm:
+            parse_bulk_specs("web | nginx:1.27\nweb | redis:7")
+        self.assertIn("重复容器名", str(cm.exception))
+        with self.assertRaises(ValueError) as cm:
+            parse_bulk_specs("# 只有注释\n\n")
+        self.assertIn("没有可部署的容器", str(cm.exception))
+        with self.assertRaises(ValueError) as cm:
+            parse_bulk_specs("web | nginx:1.27 | 99999:80")
+        self.assertIn("第 1 行", str(cm.exception))
+
+    def test_validate_spec_list(self):
+        specs = validate_spec_list([{"name": "web", "image": "nginx:1.27"}, {"name": "db", "image": "redis:7", "env": ["A=1"]}])
+        self.assertEqual([s["name"] for s in specs], ["web", "db"])
+        self.assertEqual(specs[1]["env"], ["A=1"])
+        for bad, msg in (
+            ([], "至少一个容器配置"),
+            ("x", "至少一个容器配置"),
+            (["x"], "第 1 项不是对象"),
+            ([{"name": "web", "image": "nginx"}, {"name": "web", "image": "redis"}], "重复的容器名"),
+            ([{"name": "bad name", "image": "nginx"}], "第 1 项"),
+        ):
+            with self.assertRaises(ValueError) as cm:
+                validate_spec_list(bad)
+            self.assertIn(msg, str(cm.exception))
+
+    def test_deploy_containers_partial_failure(self):
+        ctx = make_ctx(CtrSSH(lambda cmd: CommandResult(0, "")))
+        logs = []
+        ctx.log = logs.append
+
+        def fake_deploy(ctx_, spec):
+            if spec["name"] == "b":
+                raise DeployError("拉取镜像失败")
+            return {"name": spec["name"], "image": spec["image"]}
+
+        specs = [{"name": n, "image": "nginx:1.27"} for n in ("a", "b", "c")]
+        with patch("deploykit.containers.deploy_container", side_effect=fake_deploy):
+            res = deploy_containers(ctx, specs)
+        self.assertEqual(res["ok_count"], 2)
+        self.assertEqual(res["fail_count"], 1)
+        self.assertEqual([x["name"] for x in res["items"]], ["a", "b", "c"])
+        self.assertTrue(res["items"][0]["ok"])
+        self.assertFalse(res["items"][1]["ok"])
+        self.assertIn("拉取镜像失败", res["items"][1]["error"])
+        self.assertTrue(res["items"][2]["ok"])
+        self.assertTrue(any("[批量] 容器 b 部署失败" in x for x in logs))
+
+    def test_upgrade_containers(self):
+        ctx = make_ctx(CtrSSH(lambda cmd: CommandResult(0, "")))
+        logs = []
+        ctx.log = logs.append
+        calls = []
+
+        def fake_upgrade(ctx_, name, image=None, tag=None, force=False):
+            calls.append((name, image, tag, force))
+            if name == "db":
+                raise DeployError("新容器启动失败，已回滚旧容器")
+            if name == "api":
+                return {"changed": False, "image": "api:1"}
+            return {"changed": True, "old_image": "web:1", "new_image": "web:2"}
+
+        with patch("deploykit.containers.upgrade_container", side_effect=fake_upgrade):
+            res = upgrade_containers(ctx, ["web", "db", "api"], image="nginx:1.28", force=True)
+        self.assertEqual(res["ok_count"], 2)
+        self.assertEqual(res["fail_count"], 1)
+        self.assertTrue(res["items"][0]["changed"])
+        self.assertFalse(res["items"][1]["ok"])
+        self.assertFalse(res["items"][2]["changed"])
+        self.assertEqual(calls, [("web", "nginx:1.28", None, True), ("db", "nginx:1.28", None, True), ("api", "nginx:1.28", None, True)])
+        self.assertTrue(any("已升级" in x for x in logs))
+        self.assertTrue(any("镜像已是最新" in x for x in logs))
+
+    def test_container_actions_many(self):
+        ctx = make_ctx(CtrSSH(lambda cmd: CommandResult(0, "")))
+        logs = []
+        ctx.log = logs.append
+
+        def fake_action(ctx_, name, action):
+            if name == "b":
+                raise DeployError("容器不存在")
+            return {"name": name, "action": action}
+
+        with patch("deploykit.containers.container_action", side_effect=fake_action):
+            res = container_actions(ctx, "a, b, c", "restart")
+        self.assertEqual((res["ok_count"], res["fail_count"]), (2, 1))
+        self.assertFalse(res["items"][1]["ok"])
+        self.assertIn("容器不存在", res["items"][1]["error"])
+        self.assertTrue(any("[批量] 容器 a 已重启" in x for x in logs))
+        with self.assertRaises(ValueError) as cm:
+            container_actions(ctx, ["a"], "killall")
+        self.assertIn("不支持的容器操作", str(cm.exception))
+        with self.assertRaises(ValueError):
+            container_actions(ctx, [], "stop")
+
+    def test_cli_load_spec_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            text_file = os.path.join(tmp, "specs.txt")
+            with open(text_file, "w", encoding="utf-8-sig") as f:
+                f.write("# c\nweb | nginx:1.27\nredis | redis:7 | 6379:6379\n")
+            self.assertEqual([s["name"] for s in cli._load_spec_file(text_file)], ["web", "redis"])
+
+            arr_file = os.path.join(tmp, "specs.json")
+            with open(arr_file, "w", encoding="utf-8") as f:
+                json.dump([{"name": "web", "image": "nginx:1.27"}, {"name": "db", "image": "postgres:16"}], f)
+            self.assertEqual([s["name"] for s in cli._load_spec_file(arr_file)], ["web", "db"])
+
+            one_file = os.path.join(tmp, "one.json")
+            with open(one_file, "w", encoding="utf-8") as f:
+                json.dump({"name": "web", "image": "nginx:1.27"}, f)
+            self.assertEqual(len(cli._load_spec_file(one_file)), 1)
+
+            bad_json = os.path.join(tmp, "bad.json")
+            with open(bad_json, "w", encoding="utf-8") as f:
+                f.write("[{bad json")
+            with self.assertRaises(ValueError) as cm:
+                cli._load_spec_file(bad_json)
+            self.assertIn("解析", str(cm.exception))
+
+            bad_text = os.path.join(tmp, "bad.txt")
+            with open(bad_text, "w", encoding="utf-8") as f:
+                f.write("onlyname\n")
+            with self.assertRaises(ValueError):
+                cli._load_spec_file(bad_text)
+
+            with self.assertRaises(OSError):
+                cli._load_spec_file(os.path.join(tmp, "missing.txt"))
+
+    def test_cli_spec_file_deploy(self):
+        parser = cli.build_parser()
+        ctx = make_ctx(CtrSSH(lambda cmd: CommandResult(0, "")))
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "c.txt")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("web | nginx:1.27\nredis | redis:7\n")
+            a = parser.parse_args(["containers", "-H", "1.2.3.4", "deploy", "--spec-file", p, "--json"])
+            fake = {"items": [{"name": "web", "ok": True}, {"name": "redis", "ok": True}], "ok_count": 2, "fail_count": 0}
+            buf = io.StringIO()
+            with patch("deploykit.cli.deploy_containers", return_value=fake) as m, contextlib.redirect_stdout(buf):
+                rc = cli._containers_on_ctx(ctx, a, "deploy", "", [])
+            self.assertEqual(rc, 0)
+            self.assertEqual([s["name"] for s in m.call_args.args[1]], ["web", "redis"])
+            self.assertEqual(json.loads(buf.getvalue())["ok_count"], 2)
+            # 有失败项时退出码为 1
+            fake2 = {"items": [{"name": "web", "ok": False, "error": "x"}], "ok_count": 0, "fail_count": 1}
+            with patch("deploykit.cli.deploy_containers", return_value=fake2), contextlib.redirect_stdout(io.StringIO()):
+                rc = cli._containers_on_ctx(ctx, a, "deploy", "", [])
+            self.assertEqual(rc, 1)
+
+    def test_cli_multi_upgrade_and_action(self):
+        parser = cli.build_parser()
+        ctx = make_ctx(CtrSSH(lambda cmd: CommandResult(0, "")))
+        a = parser.parse_args(["containers", "-H", "1.2.3.4", "upgrade", "web,db", "--image", "nginx:1.28", "--json"])
+        fake = {
+            "items": [{"name": "web", "ok": True, "changed": True, "result": {"old_image": "nginx:1.27", "new_image": "nginx:1.28"}}],
+            "ok_count": 1,
+            "fail_count": 0,
+        }
+        buf = io.StringIO()
+        with patch("deploykit.cli.upgrade_containers", return_value=fake) as m, contextlib.redirect_stdout(buf):
+            rc = cli._containers_on_ctx(ctx, a, "upgrade", "web,db", ["web", "db"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(m.call_args.args[1], ["web", "db"])
+        self.assertEqual(m.call_args.kwargs.get("image"), "nginx:1.28")
+
+        a = parser.parse_args(["containers", "-H", "1.2.3.4", "restart", "web,db", "--json"])
+        res = {"items": [{"name": "web", "ok": True}, {"name": "db", "ok": True}], "ok_count": 2, "fail_count": 0}
+        with patch("deploykit.cli.container_actions", return_value=res) as m, contextlib.redirect_stdout(io.StringIO()):
+            rc = cli._containers_on_ctx(ctx, a, "restart", "web,db", ["web", "db"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(m.call_args.args[1:], (["web", "db"], "restart"))
+
+        # replace / logs 不支持一次多个容器
+        a = parser.parse_args(["containers", "-H", "1.2.3.4", "replace", "web,db"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli._containers_on_ctx(ctx, a, "replace", "web,db", ["web", "db"]), 1)
+        a = parser.parse_args(["containers", "-H", "1.2.3.4", "logs", "web,db"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli._containers_on_ctx(ctx, a, "logs", "web,db", ["web", "db"]), 1)
+
+    def test_cmd_containers_rejects_multi_host_mutation(self):
+        parser = cli.build_parser()
+        a = parser.parse_args(["containers", "-H", "1.2.3.4,5.6.7.8", "restart", "web"])
+        buf = io.StringIO()
+        with patch("deploykit.cli._session_from_args") as s, contextlib.redirect_stdout(buf):
+            rc = cli._cmd_containers(a)
+        self.assertEqual(rc, 1)
+        s.assert_not_called()
+        self.assertIn("不支持批量主机", buf.getvalue())
 
 
 if __name__ == "__main__":

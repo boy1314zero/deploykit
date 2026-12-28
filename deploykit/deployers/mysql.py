@@ -39,6 +39,7 @@ class MysqlDeployer(Deployer):
     )
     default_version = ""
     default_label = "系统软件源默认（MySQL / MariaDB）"
+    managed_files = ("/etc/apt/sources.list.d/mysql.list", "/usr/share/keyrings/mysql.gpg")
 
     def detect(self, ctx: DeployContext):
         return cmd_version(

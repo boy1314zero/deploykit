@@ -7,6 +7,7 @@ import os
 import posixpath
 import shlex
 import socket
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -19,6 +20,10 @@ from .config import resolve_key_path
 
 class SSHError(RuntimeError):
     pass
+
+
+class SSHCancelled(RuntimeError):
+    """任务被用户取消（关闭了正在执行的远端通道）。刻意不继承 SSHError，避免被部署器的回退逻辑当成普通失败吞掉。"""
 
 
 @dataclass
@@ -84,6 +89,27 @@ class SSHSession:
         self._client: Optional[paramiko.SSHClient] = None
         self._sudo_checked = False
         self._sudo_needs_password = False
+        # 任务取消：cancel() 关闭当前活动通道，_exec 在循环里检测到标记后抛出 SSHCancelled（一次性消费）
+        self._cancel = threading.Event()
+        self._chan_lock = threading.Lock()
+        self._active_chan = None
+        self.cancelled = False
+
+    def clear_cancel(self) -> None:
+        """开始新任务前清除取消标记。"""
+        self._cancel.clear()
+        self.cancelled = False
+
+    def cancel(self) -> None:
+        """请求取消当前正在执行的远端命令：立即关闭活动通道，使阻塞中的 run/run_script 抛出 SSHCancelled。"""
+        self._cancel.set()
+        with self._chan_lock:
+            chan = self._active_chan
+        if chan is not None:
+            try:
+                chan.close()
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------ 连接
     def connect(self) -> None:
@@ -160,62 +186,78 @@ class SSHSession:
         if transport is None or not transport.is_active():
             raise SSHError("SSH 连接已断开")
         chan = transport.open_session()
+        with self._chan_lock:
+            self._active_chan = chan
         try:
-            chan.settimeout(0.0)
-            chan.exec_command(command)
-        except Exception as e:
-            chan.close()
-            raise SSHError(f"执行命令失败: {e}") from e
-        if stdin_data is not None:
             try:
-                chan.sendall((stdin_data + "\n").encode("utf-8"))
-                chan.shutdown_write()
+                chan.settimeout(0.0)
+                chan.exec_command(command)
+            except Exception as e:
+                raise SSHError(f"执行命令失败: {e}") from e
+            if stdin_data is not None:
+                try:
+                    chan.sendall((stdin_data + "\n").encode("utf-8"))
+                    chan.shutdown_write()
+                except Exception:
+                    pass
+            out = bytearray()
+            deadline = time.time() + timeout
+            stream_on = self.on_output is not None and not quiet
+            cancelled = False
+            while True:
+                if self._cancel.is_set():
+                    cancelled = True
+                    break
+                chunk = b""
+                try:
+                    if chan.recv_ready():
+                        chunk = chan.recv(65536)
+                    elif chan.recv_stderr_ready():
+                        chunk = chan.recv_stderr(65536)
+                except (socket.timeout, TimeoutError):
+                    chunk = b""
+                except Exception:
+                    if self._cancel.is_set() or getattr(chan, "closed", False):
+                        cancelled = self._cancel.is_set()
+                        break
+                    raise
+                if chunk:
+                    out.extend(chunk)
+                    if stream_on:
+                        self.on_output(chunk.decode("utf-8", "replace"))
+                    continue
+                if chan.exit_status_ready():
+                    try:
+                        while chan.recv_ready():
+                            data = chan.recv(65536)
+                            out.extend(data)
+                            if stream_on:
+                                self.on_output(data.decode("utf-8", "replace"))
+                        while chan.recv_stderr_ready():
+                            data = chan.recv_stderr(65536)
+                            out.extend(data)
+                            if stream_on:
+                                self.on_output(data.decode("utf-8", "replace"))
+                    except Exception:
+                        pass
+                    break
+                if time.time() > deadline:
+                    raise SSHError(f"命令执行超时（>{timeout}s）: {command[:80]}")
+                time.sleep(0.02)
+            if cancelled or self._cancel.is_set():
+                # 一次性消费取消标记：随后执行的回滚命令可以继续跑，直到用户再次取消
+                self._cancel.clear()
+                self.cancelled = True
+                raise SSHCancelled("任务已取消")
+            rc = chan.recv_exit_status()
+        finally:
+            with self._chan_lock:
+                if self._active_chan is chan:
+                    self._active_chan = None
+            try:
+                chan.close()
             except Exception:
                 pass
-        out = bytearray()
-        deadline = time.time() + timeout
-        stream_on = self.on_output is not None and not quiet
-        while True:
-            chunk = b""
-            try:
-                if chan.recv_ready():
-                    chunk = chan.recv(65536)
-                elif chan.recv_stderr_ready():
-                    chunk = chan.recv_stderr(65536)
-            except (socket.timeout, TimeoutError):
-                chunk = b""
-            if chunk:
-                out.extend(chunk)
-                if stream_on:
-                    self.on_output(chunk.decode("utf-8", "replace"))
-                continue
-            if chan.exit_status_ready():
-                try:
-                    while chan.recv_ready():
-                        data = chan.recv(65536)
-                        out.extend(data)
-                        if stream_on:
-                            self.on_output(data.decode("utf-8", "replace"))
-                    while chan.recv_stderr_ready():
-                        data = chan.recv_stderr(65536)
-                        out.extend(data)
-                        if stream_on:
-                            self.on_output(data.decode("utf-8", "replace"))
-                except Exception:
-                    pass
-                break
-            if time.time() > deadline:
-                try:
-                    chan.close()
-                except Exception:
-                    pass
-                raise SSHError(f"命令执行超时（>{timeout}s）: {command[:80]}")
-            time.sleep(0.02)
-        rc = chan.recv_exit_status()
-        try:
-            chan.close()
-        except Exception:
-            pass
         if stream_on:
             self.on_output("\n")  # 触发行缓冲 flush
         return rc, out.decode("utf-8", "replace")

@@ -33,6 +33,7 @@ class PythonDeployer(Deployer):
     )
     default_version = ""
     default_label = "系统自带 python3"
+    managed_files = ("/etc/pip.conf",)
 
     def detect(self, ctx: DeployContext):
         return cmd_version(ctx.ssh, "python3 --version")

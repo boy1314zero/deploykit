@@ -9,7 +9,8 @@ import re
 import sys
 
 from . import __version__, ui
-from .checks import FAIL, WARN, get_auditors
+from .batch import Target, parse_hosts_text
+from .checks import FAIL, INFO, PASS, WARN, get_auditors
 from .config import (
     KEYS_DIR,
     PLUGIN_DIR,
@@ -23,18 +24,23 @@ from .config import (
 from .containers import (
     ACTION_LABELS,
     container_action,
+    container_actions,
     container_logs,
     deploy_container,
+    deploy_containers,
     list_containers,
     list_images,
+    parse_bulk_specs,
     replace_container,
     upgrade_container,
+    upgrade_containers,
     validate_deploy_spec,
+    validate_spec_list,
 )
 from .core import print_findings, run_auditors, run_deployers, summarize
 from .deployers import DeployContext, get_deployer, get_deployers, inspect_all
 from .hardening import apply_firewall_baseline, apply_ssh_hardening
-from .ssh import SSHError, SSHSession
+from .ssh import SSHCancelled, SSHError, SSHSession
 from .system import collect_resources, detect_system
 from .timesync import sync_server_time
 
@@ -353,7 +359,8 @@ def cmd_interactive() -> int:
 
 # ====================================================================== 非交互模式
 def _add_conn_args(p: argparse.ArgumentParser, with_deploy: bool, audit_opts: bool = True) -> None:
-    p.add_argument("-H", "--host", required=True)
+    p.add_argument("-H", "--host", default="", help="服务器地址；多台用逗号分隔（如 1.2.3.4,5.6.7.8）")
+    p.add_argument("--hosts-file", default="", help="批量主机清单文件（每行一个：host / host:port / user@host:port，# 开头为注释）")
     p.add_argument("-P", "--port", type=int, default=22)
     p.add_argument("-u", "--user", default="root")
     p.add_argument("--auth", choices=["key", "password"], default="key")
@@ -369,6 +376,7 @@ def _add_conn_args(p: argparse.ArgumentParser, with_deploy: bool, audit_opts: bo
             help="指定环境版本，逗号分隔，如 docker=27,nodejs=22,nginx=stable,mysql=8.4,python=3.12",
         )
         p.add_argument("--node-major", default=None, help="Node.js 主版本（同 --versions nodejs=22，默认 24）")
+        p.add_argument("--no-rollback", action="store_true", help="部署失败时不自动回滚已安装的软件包/配置")
     if audit_opts:
         p.add_argument("--ssh-port", type=int, default=None, help="覆盖 SSH 端口（默认自动探测）")
         p.add_argument("--no-audit", action="store_true", help="不执行复查")
@@ -416,6 +424,7 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--command", dest="container_command", metavar="CMD", default="", help="覆盖镜像 CMD 的启动命令")
     pc.add_argument("--tail", type=int, default=200, help="logs 显示行数（默认 200）")
     pc.add_argument("--force", action="store_true", help="upgrade 时镜像未变化也强制重建")
+    pc.add_argument("--spec-file", default="", help="deploy 时从文件批量部署（每行: 容器名|镜像|端口|卷|环境变量|重启策略|网络，或 JSON 数组）")
 
     sub.add_parser("list", help="列出可用部署器与复查项")
     pt = sub.add_parser("synctime", aliases=["time"], help="以本机当前时间为准校准服务器系统时间（可选写入硬件时钟）")
@@ -459,33 +468,114 @@ def _session_from_args(args, printer: ui.StreamPrinter, json_mode: bool = False)
     return session
 
 
-def _cmd_run(args, audit_only: bool = False) -> int:
-    printer = ui.StreamPrinter(enabled=not args.quiet and not args.json)
-
-    # 版本选择：--versions 优先，--node-major 作为 nodejs 的兼容别名
-    versions: dict[str, str] = {}
-    if getattr(args, "versions", ""):
+def _collect_targets(args) -> list[Target]:
+    """收集本次要操作的主机：-H（可逗号分隔）与 --hosts-file 合并解析。"""
+    file_text = ""
+    hosts_file = getattr(args, "hosts_file", "") or ""
+    if hosts_file:
         try:
-            versions = _parse_versions(args.versions)
-        except ValueError as e:
-            ui.err(str(e))
-            return 1
-    if getattr(args, "node_major", None):
-        versions.setdefault("nodejs", str(args.node_major))
-    ver_err = _validate_versions(versions)
-    if ver_err:
-        ui.err(ver_err)
-        return 1
+            with open(hosts_file, "r", encoding="utf-8-sig") as f:
+                file_text = f.read()
+        except OSError as e:
+            raise ValueError(f"无法读取主机清单文件 {hosts_file}: {e}") from e
+    return parse_hosts_text(getattr(args, "host", "") or "", file_text)
 
-    session = _session_from_args(args, printer, json_mode=args.json)
+
+def _is_plain_target(args, target: Target) -> bool:
+    """是否是 -H 直接给出的单台主机（沿用 _session_from_args 的既有路径）。"""
+    return not getattr(args, "hosts_file", "") and target.user == "" and target.port == 0 and target.host == (args.host or "").strip()
+
+
+def _session_for_target(args, target: Target, printer: ui.StreamPrinter, json_mode: bool = False) -> SSHSession | None:
+    password = args.password or os.environ.get("DEPLOYKIT_PASSWORD")
+    sudo_password = args.sudo_password or os.environ.get("DEPLOYKIT_SUDO_PASSWORD")
+    key_path = args.key
+    if args.auth == "key" and not key_path:
+        key_path = _default_key_path()
+    session = SSHSession(
+        host=target.host,
+        port=target.port or args.port,
+        user=target.user or args.user,
+        auth=args.auth,
+        key_path=key_path or "",
+        password=password,
+        sudo_password=sudo_password,
+        on_output=printer,
+        prompt_password=_prompt_password,
+        prompt_passphrase=_prompt_password,
+        prompt_sudo=_prompt_password,
+        timeout=args.timeout,
+    )
+    if not json_mode:
+        ui.info(f"连接 {session.target} ...")
+    try:
+        session.connect()
+    except SSHError as e:
+        ui.err(str(e))
+        return None
+    if not json_mode:
+        ui.ok("连接成功")
+    return session
+
+
+def _print_batch_summary(results: list[dict], title: str = "批量结果") -> None:
+    ui.step(title)
+    w = max([len(str(r.get("target") or r.get("host") or "")) for r in results] + [8])
+    ok_n = sum(1 for r in results if r.get("ok"))
+    for r in results:
+        status = ui.c("成功", "green") if r.get("ok") else ui.c("失败", "red")
+        parts: list[str] = []
+        outs = r.get("outcomes") or []
+        if outs:
+            parts.append(f"部署 {sum(1 for x in outs if x.get('ok'))}/{len(outs)}")
+            rb = sum(1 for x in outs if x.get("rolled_back"))
+            if rb:
+                parts.append(f"已回滚 {rb}")
+        c = r.get("counts")
+        if c:
+            parts.append(f"复查 通过{c.get(PASS, 0)}/警告{c.get(WARN, 0)}/失败{c.get(FAIL, 0)}/信息{c.get(INFO, 0)}")
+        if r.get("detail"):
+            parts.append(str(r["detail"]))
+        if r.get("error"):
+            parts.append(str(r["error"]))
+        label = str(r.get("target") or r.get("host") or "")
+        print(f"  {label.ljust(w)}  {status}  {' | '.join(parts)}")
+    print(ui.c(f"共 {len(results)} 台：成功 {ok_n} / 失败 {len(results) - ok_n}", "gray"))
+
+
+def _run_on_target(args, audit_only: bool, versions: dict[str, str], target: Target, printer: ui.StreamPrinter, multi: bool) -> dict:
+    """对单台主机执行 run / audit 流程，返回结果字典（不抛异常，失败记录在 error）。"""
+    label = target.label(default_user=args.user, default_port=args.port)
+    if multi and not args.json:
+        ui.step(f"主机: {label}")
+    if _is_plain_target(args, target):
+        session = _session_from_args(args, printer, json_mode=args.json)
+    else:
+        session = _session_for_target(args, target, printer, json_mode=args.json)
+    result: dict = {
+        "host": target.host,
+        "target": label,
+        "ok": False,
+        "error": None,
+        "system": None,
+        "counts": None,
+        "findings": [],
+        "outcomes": [],
+    }
     if session is None:
-        return 1
+        result["error"] = "连接失败"
+        return result
     try:
         system = detect_system(session)
+        result["system"] = system.__dict__
         ctx = DeployContext(
             ssh=session,
             system=system,
-            options={"mirror": args.mirror, "node_major": str(args.node_major or "24")},
+            options={
+                "mirror": args.mirror,
+                "node_major": str(args.node_major or "24"),
+                "rollback": not getattr(args, "no_rollback", False),
+            },
             log=ui.info,
         )
         for did, val in versions.items():
@@ -507,16 +597,20 @@ def _cmd_run(args, audit_only: bool = False) -> int:
             raw = args.env.strip().lower()
             ids = [d.id for d in get_deployers()] if raw == "all" else [x.strip() for x in raw.split(",") if x.strip()]
             outcomes = run_deployers(ctx, ids)
+            result["outcomes"] = [o.as_dict() for o in outcomes]
             deploy_failed = any(not o.ok for o in outcomes)
             if not args.json:
                 ui.step("部署结果")
                 for o in outcomes:
                     (ui.ok if o.ok else ui.err)(f"{o.name}" + ("" if o.ok else f": {o.message}"))
+                    if o.rollback_message:
+                        ui.info(f"  回滚: {o.rollback_message}")
 
         # 复查
         findings = []
         if not args.no_audit or audit_only:
             findings = run_auditors(ctx)
+            result["findings"] = [f.__dict__ for f in findings]
             if not args.json:
                 ui.step("端口防护复查")
                 print_findings(findings)
@@ -540,29 +634,65 @@ def _cmd_run(args, audit_only: bool = False) -> int:
                     ui.err(f"SSH 加固失败: {e}")
                     deploy_failed = True
             findings = run_auditors(ctx)
+            result["findings"] = [f.__dict__ for f in findings]
             if not args.json:
                 ui.step("加固后复查")
                 print_findings(findings)
 
         counts = summarize(findings) if findings else None
-        if args.json:
-            import json
-
-            print(
-                json.dumps(
-                    {
-                        "host": args.host,
-                        "system": system.__dict__,
-                        "counts": counts,
-                        "findings": [f.__dict__ for f in findings],
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
-        return 0 if not deploy_failed and (counts is None or counts.get(FAIL, 0) == 0) else 1
+        result["counts"] = counts
+        result["ok"] = (not deploy_failed) and (counts is None or counts.get(FAIL, 0) == 0)
+        if not result["ok"] and not result["error"]:
+            result["error"] = "部署失败" if deploy_failed else f"复查有 {counts.get(FAIL, 0)} 项未通过"
+        return result
+    except SSHCancelled:
+        result["error"] = "已取消"
+        return result
+    except Exception as e:
+        result["error"] = str(e)
+        if not args.json:
+            ui.err(f"执行失败: {e}")
+        return result
     finally:
         session.close()
+
+
+def _cmd_run(args, audit_only: bool = False) -> int:
+    printer = ui.StreamPrinter(enabled=not args.quiet and not args.json)
+
+    # 版本选择：--versions 优先，--node-major 作为 nodejs 的兼容别名
+    versions: dict[str, str] = {}
+    if getattr(args, "versions", ""):
+        try:
+            versions = _parse_versions(args.versions)
+        except ValueError as e:
+            ui.err(str(e))
+            return 1
+    if getattr(args, "node_major", None):
+        versions.setdefault("nodejs", str(args.node_major))
+    ver_err = _validate_versions(versions)
+    if ver_err:
+        ui.err(ver_err)
+        return 1
+
+    try:
+        targets = _collect_targets(args)
+    except ValueError as e:
+        ui.err(str(e))
+        return 1
+    multi = len(targets) > 1
+    results: list[dict] = []
+    for t in targets:
+        results.append(_run_on_target(args, audit_only, versions, t, printer, multi))
+
+    if args.json:
+        import json
+
+        payload = results if multi else results[0]
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    elif multi:
+        _print_batch_summary(results, "批量执行结果")
+    return 0 if all(r["ok"] for r in results) else 1
 
 
 # ====================================================================== Docker 容器管理
@@ -595,140 +725,280 @@ def _print_image_table(items: list[dict]) -> None:
         )
 
 
+def _print_container_result(res: dict, action: str, json_mode: bool) -> int:
+    """打印批量容器操作结果，返回退出码（有失败项返回 1）。"""
+    if json_mode:
+        import json
+
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if not res.get("fail_count") else 1
+    for it in res.get("items") or []:
+        name = it.get("name", "")
+        if it.get("ok"):
+            extra = ""
+            if it.get("changed") is True:
+                r = it.get("result") or {}
+                extra = f"（{r.get('old_image')} → {r.get('new_image')}）"
+            elif it.get("changed") is False:
+                extra = "（镜像已是最新，无需升级）"
+            ui.ok(f"容器 {name} {ACTION_LABELS.get(action, action)}成功{extra}")
+        else:
+            ui.err(f"容器 {name} {ACTION_LABELS.get(action, action)}失败: {it.get('error')}")
+    ok_n, fail_n = res.get("ok_count", 0), res.get("fail_count", 0)
+    ui.info(f"共 {ok_n + fail_n} 个容器：成功 {ok_n} / 失败 {fail_n}")
+    return 0 if not fail_n else 1
+
+
 def _cmd_containers(args) -> int:
     printer = ui.StreamPrinter(enabled=not args.quiet and not args.json)
-    session = _session_from_args(args, printer, json_mode=args.json)
-    if session is None:
-        return 1
     try:
-        system = detect_system(session)
-        ctx = DeployContext(ssh=session, system=system, options={}, log=ui.info)
-        action = args.action
-        name = (args.name or "").strip()
-
-        if action in ("list", "images"):
-            items = list_containers(ctx) if action == "list" else list_images(ctx)
-            if args.json:
-                import json
-
-                print(json.dumps(items, ensure_ascii=False, indent=2))
-            elif action == "list":
-                _print_container_table(items)
-            else:
-                _print_image_table(items)
-            return 0
-
-        if action == "deploy":
-            spec = validate_deploy_spec(
-                {
-                    "name": name,
-                    "image": args.image,
-                    "ports": args.ports,
-                    "volumes": args.volumes,
-                    "env": args.env,
-                    "restart": args.restart or "unless-stopped",
-                    "network": args.network,
-                    "command": args.container_command,
-                }
-            )
-            res = deploy_container(ctx, spec)
-            if args.json:
-                import json
-
-                print(json.dumps(res, ensure_ascii=False, indent=2))
-            return 0
-
-        if not name:
-            ui.err(f"containers {action} 需要指定容器名")
-            return 1
-
-        if action == "upgrade":
-            res = upgrade_container(ctx, name, image=args.image or None, tag=args.tag or None, force=args.force)
-            if args.json:
-                import json
-
-                print(json.dumps(res, ensure_ascii=False, indent=2))
-            return 0
-
-        if action == "replace":
-            res = replace_container(
-                ctx,
-                name,
-                image=args.image or None,
-                tag=args.tag or None,
-                env=args.env or None,
-                ports=args.ports or None,
-                volumes=args.volumes or None,
-                command=args.container_command or None,
-                network=args.network or None,
-                restart=args.restart or None,
-            )
-            if args.json:
-                import json
-
-                print(json.dumps(res, ensure_ascii=False, indent=2))
-            return 0
-
-        if action == "logs":
-            text = container_logs(ctx, name, args.tail)
-            if args.json:
-                import json
-
-                print(json.dumps({"name": name, "logs": text}, ensure_ascii=False, indent=2))
-            else:
-                print(text, end="" if text.endswith("\n") or not text else "\n")
-            return 0
-
-        if action in ("start", "stop", "restart", "rm"):
-            res = container_action(ctx, name, action)
-            if args.json:
-                import json
-
-                print(json.dumps(res, ensure_ascii=False, indent=2))
-            else:
-                ui.ok(f"容器 {name} {ACTION_LABELS[action]}成功")
-            return 0
-
-        ui.err(f"未知操作: {action}")
-        return 1
-    except Exception as e:  # DeployError / SSHError / 校验错误统一提示
+        targets = _collect_targets(args)
+    except ValueError as e:
         ui.err(str(e))
         return 1
-    finally:
-        session.close()
+    multi = len(targets) > 1
+    action = args.action
+    if multi and action not in ("list", "images"):
+        ui.err(f"容器变更操作（{action}）不支持批量主机，请逐台执行；批量仅支持 list / images")
+        return 1
+
+    raw_name = (args.name or "").strip()
+    names = [x.strip() for x in raw_name.split(",") if x.strip()]
+
+    if not multi:
+        t = targets[0]
+        if _is_plain_target(args, t):
+            session = _session_from_args(args, printer, json_mode=args.json)
+        else:
+            session = _session_for_target(args, t, printer, json_mode=args.json)
+        if session is None:
+            return 1
+        try:
+            system = detect_system(session)
+            ctx = DeployContext(ssh=session, system=system, options={}, log=ui.info)
+            return _containers_on_ctx(ctx, args, action, raw_name, names)
+        except Exception as e:  # DeployError / SSHError / 校验错误统一提示
+            if args.json:
+                import json
+
+                print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False, indent=2))
+            else:
+                ui.err(str(e))
+            return 1
+        finally:
+            session.close()
+
+    # 批量 list / images：逐台连接
+    all_items: list[dict] = []
+    for t in targets:
+        label = t.label(default_user=args.user, default_port=args.port)
+        if not args.json:
+            ui.step(f"主机: {label}")
+        session = _session_for_target(args, t, printer, json_mode=args.json)
+        if session is None:
+            all_items.append({"host": t.host, "target": label, "ok": False, "error": "连接失败"})
+            continue
+        try:
+            system = detect_system(session)
+            ctx = DeployContext(ssh=session, system=system, options={}, log=ui.info)
+            items = list_containers(ctx) if action == "list" else list_images(ctx)
+            all_items.append({"host": t.host, "target": label, "ok": True, "items": items})
+            if not args.json:
+                if action == "list":
+                    _print_container_table(items)
+                else:
+                    _print_image_table(items)
+        except Exception as e:
+            all_items.append({"host": t.host, "target": label, "ok": False, "error": str(e)})
+            if not args.json:
+                ui.err(str(e))
+        finally:
+            session.close()
+    if args.json:
+        import json
+
+        print(json.dumps(all_items, ensure_ascii=False, indent=2))
+    else:
+        ok_n = sum(1 for x in all_items if x.get("ok"))
+        ui.info(f"共 {len(all_items)} 台：成功 {ok_n} / 失败 {len(all_items) - ok_n}")
+    return 0 if all(x.get("ok") for x in all_items) else 1
+
+
+def _load_spec_file(path: str) -> list[dict]:
+    with open(path, "r", encoding="utf-8-sig") as f:
+        text = f.read()
+    stripped = text.strip()
+    if stripped.startswith(("[", "{")):
+        import json
+
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"解析 {path} 失败: {e}") from e
+        specs = data if isinstance(data, list) else [data]
+        return validate_spec_list(specs)
+    return parse_bulk_specs(text)
+
+
+def _containers_on_ctx(ctx: DeployContext, args, action: str, raw_name: str, names: list[str]) -> int:
+    if action in ("list", "images"):
+        items = list_containers(ctx) if action == "list" else list_images(ctx)
+        if args.json:
+            import json
+
+            print(json.dumps(items, ensure_ascii=False, indent=2))
+        elif action == "list":
+            _print_container_table(items)
+        else:
+            _print_image_table(items)
+        return 0
+
+    if action == "deploy":
+        if args.spec_file:
+            try:
+                specs = _load_spec_file(args.spec_file)
+            except (OSError, ValueError) as e:
+                ui.err(str(e))
+                return 1
+            res = deploy_containers(ctx, specs)
+            return _print_container_result(res, "deploy", args.json)
+        spec = validate_deploy_spec(
+            {
+                "name": raw_name,
+                "image": args.image,
+                "ports": args.ports,
+                "volumes": args.volumes,
+                "env": args.env,
+                "restart": args.restart or "unless-stopped",
+                "network": args.network,
+                "command": args.container_command,
+            }
+        )
+        res = deploy_container(ctx, spec)
+        if args.json:
+            import json
+
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if not names:
+        ui.err(f"containers {action} 需要指定容器名")
+        return 1
+
+    if action == "upgrade":
+        if len(names) > 1:
+            res = upgrade_containers(ctx, names, image=args.image or None, tag=args.tag or None, force=args.force)
+            return _print_container_result(res, "upgrade", args.json)
+        res = upgrade_container(ctx, names[0], image=args.image or None, tag=args.tag or None, force=args.force)
+        if args.json:
+            import json
+
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if action == "replace":
+        if len(names) > 1:
+            ui.err("replace 一次只能替换一个容器（请逐台执行）")
+            return 1
+        res = replace_container(
+            ctx,
+            names[0],
+            image=args.image or None,
+            tag=args.tag or None,
+            env=args.env or None,
+            ports=args.ports or None,
+            volumes=args.volumes or None,
+            command=args.container_command or None,
+            network=args.network or None,
+            restart=args.restart or None,
+        )
+        if args.json:
+            import json
+
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if action == "logs":
+        if len(names) > 1:
+            ui.err("logs 一次只能查看一个容器")
+            return 1
+        text = container_logs(ctx, names[0], args.tail)
+        if args.json:
+            import json
+
+            print(json.dumps({"name": names[0], "logs": text}, ensure_ascii=False, indent=2))
+        else:
+            print(text, end="" if text.endswith("\n") or not text else "\n")
+        return 0
+
+    if action in ("start", "stop", "restart", "rm"):
+        if len(names) > 1:
+            res = container_actions(ctx, names, action)
+            return _print_container_result(res, action, args.json)
+        res = container_action(ctx, names[0], action)
+        if args.json:
+            import json
+
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            ui.ok(f"容器 {names[0]} {ACTION_LABELS[action]}成功")
+        return 0
+
+    ui.err(f"未知操作: {action}")
+    return 1
 
 
 # ====================================================================== 时间同步
 def _cmd_synctime(args) -> int:
     printer = ui.StreamPrinter(enabled=not args.quiet and not args.json)
-    session = _session_from_args(args, printer, json_mode=args.json)
-    if session is None:
-        return 1
     try:
-        system = detect_system(session)
-        ctx = DeployContext(ssh=session, system=system, options={}, log=ui.info)
-        res = sync_server_time(ctx, write_hwclock=not getattr(args, "no_hwclock", False))
-        if args.json:
-            import json
-
-            print(json.dumps(res.as_dict(), ensure_ascii=False, indent=2))
-        else:
-            ui.ok(res.summary())
-            if res.hwclock:
-                ui.info(f"硬件时钟: {res.hwclock}")
-            if res.ntp:
-                ui.info(f"NTP: {res.ntp}")
-        return 0
-    except Exception as e:
-        if args.json:
-            import json
-
-            print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False, indent=2))
-        else:
-            ui.err(str(e))
+        targets = _collect_targets(args)
+    except ValueError as e:
+        ui.err(str(e))
         return 1
-    finally:
-        session.close()
+    multi = len(targets) > 1
+    results: list[dict] = []
+    for t in targets:
+        label = t.label(default_user=args.user, default_port=args.port)
+        if multi and not args.json:
+            ui.step(f"主机: {label}")
+        if _is_plain_target(args, t):
+            session = _session_from_args(args, printer, json_mode=args.json)
+        else:
+            session = _session_for_target(args, t, printer, json_mode=args.json)
+        item: dict = {"host": t.host, "target": label, "ok": False, "error": None}
+        if session is None:
+            item["error"] = "连接失败"
+            results.append(item)
+            continue
+        try:
+            system = detect_system(session)
+            ctx = DeployContext(ssh=session, system=system, options={}, log=ui.info)
+            res = sync_server_time(ctx, write_hwclock=not getattr(args, "no_hwclock", False))
+            item.update(res.as_dict())
+            item["ok"] = True
+            item["detail"] = res.summary()
+            if not args.json:
+                ui.ok(res.summary())
+                if res.hwclock:
+                    ui.info(f"硬件时钟: {res.hwclock}")
+                if res.ntp:
+                    ui.info(f"NTP: {res.ntp}")
+        except Exception as e:
+            item["error"] = str(e)
+            if not args.json:
+                ui.err(str(e))
+        finally:
+            session.close()
+        results.append(item)
+    if args.json:
+        import json
+
+        payload = results if multi else results[0]
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    elif multi:
+        _print_batch_summary(results, "批量时间同步结果")
+    return 0 if all(r.get("ok") for r in results) else 1
 
 
 # ====================================================================== 其他子命令
@@ -778,6 +1048,15 @@ def main(argv: list[str] | None = None) -> int:
             pass
     parser = build_parser()
     args = parser.parse_args(argv)
+    try:
+        return _dispatch(parser, args)
+    except KeyboardInterrupt:
+        print()
+        ui.warn("已取消（当前远端命令已中断）")
+        return 130
+
+
+def _dispatch(parser: argparse.ArgumentParser, args) -> int:
     if args.command in (None, "interactive"):
         return cmd_interactive()
     if args.command == "list":

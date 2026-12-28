@@ -32,6 +32,12 @@ class NginxDeployer(Deployer):
     )
     default_version = ""
     default_label = "系统软件源默认版本"
+    managed_files = (
+        "/etc/apt/sources.list.d/nginx.list",
+        "/etc/apt/preferences.d/99nginx",
+        "/etc/yum.repos.d/nginx.repo",
+        "/usr/share/keyrings/nginx-archive-keyring.gpg",
+    )
 
     def detect(self, ctx: DeployContext):
         return cmd_version(ctx.ssh, "nginx -v 2>&1 || /usr/sbin/nginx -v 2>&1")
